@@ -2,7 +2,7 @@ use crate::package::{load_package, parse_threert_url, spawn_sse_listener, Packag
 use anyhow::{anyhow, bail, Result};
 use glam::Vec3;
 use std::ffi::{c_void, CString};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;

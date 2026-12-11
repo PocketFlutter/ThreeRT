@@ -300,8 +300,12 @@ jobs:
             cargo-${{ runner.os }}-clients-ffi-
       - run: cd clients/ffi && cargo test --release
       - run: cd clients/ffi && cargo build --release --target aarch64-apple-darwin
-      - run: cd clients/ffi && cargo build --release --target aarch64-apple-ios
-      - run: cd clients/ffi && cargo build --release --target aarch64-apple-ios-sim
+      - run: |
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)"
+          cd clients/ffi && cargo build --release --target aarch64-apple-ios
+      - run: |
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim="-isysroot $(xcrun --sdk iphonesimulator --show-sdk-path)"
+          cd clients/ffi && cargo build --release --target aarch64-apple-ios-sim
       - run: |
           test -f clients/ffi/target/aarch64-apple-darwin/release/libthreert_client_ffi.a
           test -f clients/ffi/target/aarch64-apple-ios/release/libthreert_client_ffi.a
