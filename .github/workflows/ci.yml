@@ -288,6 +288,24 @@ jobs:
       - run: npm run threert -- check showcase/hello/hello.game.ts
       - run: npm run threert -- pack showcase/hello/hello.game.ts -o out/ci-hello-pkg
       - run: rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/ffi/target
+          key: cargo-${{ runner.os }}-clients-ffi-${{ hashFiles('clients/ffi/Cargo.toml', 'renderer/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-clients-ffi-
+      - run: cd clients/ffi && cargo test --release
+      - run: cd clients/ffi && cargo build --release --target aarch64-apple-darwin
+      - run: cd clients/ffi && cargo build --release --target aarch64-apple-ios
+      - run: cd clients/ffi && cargo build --release --target aarch64-apple-ios-sim
+      - run: |
+          test -f clients/ffi/target/aarch64-apple-darwin/release/libthreert_client_ffi.a
+          test -f clients/ffi/target/aarch64-apple-ios/release/libthreert_client_ffi.a
+          test -f clients/ffi/target/aarch64-apple-ios-sim/release/libthreert_client_ffi.a
       - run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version && xcrun --sdk iphonesimulator --show-sdk-version
 
   # The check to read before merging (`gh pr checks <n>`: `threert`).

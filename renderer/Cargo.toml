@@ -41,7 +41,7 @@ canvas2d-core = { package = "threert-canvas2d-core", path = "../runtime/crates/c
 # the three to the recorded hashes). wasm32 has no threads here and stays sequential: the dependency above.
 physics-core = { path = "physics-core", features = ["parallel"] }
 pollster = "0.4"
-winit = "0.30"
+winit = { version = "0.30", optional = true }
 oidn = { version = "2.5", optional = true }
 # Scene runtime of the render node (game bundles run in the renderer process, src/script.rs).
 rquickjs = "0.12"
@@ -97,7 +97,9 @@ name = "physics_scene"
 crate-type = ["cdylib"]
 
 [features]
-default = ["net", "audio"]
+default = ["net", "audio", "window"]
+# Desktop window host (`threert-render play`, `src/view.rs`). Native macOS/iOS FFI clients embed their own CAMetalLayer and disable this feature.
+window = ["dep:winit"]
 # Sound for games (src/audio: the `audio.*` messages of the host channel, docs/RUNTIME.md "Sound"): decoding, placing
 # and mixing in Rust on every platform; the device by cpal (macOS, iOS, Windows), ALSA (Linux) or AAudio (Android),
 # the last two loaded at run time. The clients turn it on with the library (`features = ["audio"]`).

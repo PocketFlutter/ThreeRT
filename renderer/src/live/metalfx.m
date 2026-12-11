@@ -1,11 +1,16 @@
 // Objective-C owns the MetalFX scaler. wgpu owns the Metal device, textures and command buffer.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <TargetConditionals.h>
+#import <simd/simd.h>
 #include <math.h>
 #include <string.h>
 
-#if __has_include(<MetalFX/MetalFX.h>)
+#if __has_include(<MetalFX/MetalFX.h>) && !(defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR)
+#define THREERT_HAS_METALFX 1
 #import <MetalFX/MetalFX.h>
+#else
+#define THREERT_HAS_METALFX 0
 #endif
 // What the SDK declares, on either platform: input content scale queries (macOS 14, iOS 17) and the reactive mask
 // (macOS 14.4, iOS 17.4). Each use also asks the object at run time.
@@ -24,7 +29,7 @@
 void *threert_fx_create(void *device, bool denoise, bool dynamic, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, float *scales, int32_t *why) {
     @autoreleasepool {
         *why = 1;
-#if __has_include(<MetalFX/MetalFX.h>)
+#if THREERT_HAS_METALFX
         if (@available(macOS 13, iOS 16, *)) {
             // Resolve the framework at runtime so the same binary runs on older systems.
             NSBundle *framework = [NSBundle bundleWithPath:@"/System/Library/Frameworks/MetalFX.framework"];
@@ -95,15 +100,16 @@ void *threert_fx_create(void *device, bool denoise, bool dynamic, uint32_t iw, u
             return (__bridge_retained void *)made;
         }
 #endif
+        (void)device; (void)denoise; (void)dynamic; (void)iw; (void)ih; (void)ow; (void)oh; (void)scales;
         return NULL;
     }
 }
 
-void threert_fx_release(void *scaler) { CFRelease(scaler); }
+void threert_fx_release(void *scaler) { if (scaler) CFRelease(scaler); }
 
 // The order is metalfx.rs's: the frame's colour, depth, motion, reactive; then the joint guides (live/reconstruction.rs).
 void threert_fx_bind(void *scaler, bool denoise, void *const *inputs, void *output) {
-#if __has_include(<MetalFX/MetalFX.h>)
+#if THREERT_HAS_METALFX
     id s = (__bridge id)scaler;
     [s setColorTexture:(__bridge id)inputs[0]];
     [s setDepthTexture:(__bridge id)inputs[1]];
@@ -124,12 +130,14 @@ void threert_fx_bind(void *scaler, bool denoise, void *const *inputs, void *outp
         d.transparencyOverlayTexture = (__bridge id)inputs[4];
     }
 #endif
+#else
+    (void)scaler; (void)denoise; (void)inputs; (void)output;
 #endif
 }
 
 void threert_fx_encode(void *scaler, bool denoise, void *command, bool reset, uint32_t iw, uint32_t ih, float jx, float jy,
                        const float *view, const float *projection) {
-#if __has_include(<MetalFX/MetalFX.h>)
+#if THREERT_HAS_METALFX
     @autoreleasepool {
         id s = (__bridge id)scaler;
         [s setDepthReversed:YES];
@@ -162,6 +170,8 @@ void threert_fx_encode(void *scaler, bool denoise, void *command, bool reset, ui
             (void)completed;
         }];
     }
+#else
+    (void)scaler; (void)denoise; (void)command; (void)reset; (void)iw; (void)ih; (void)jx; (void)jy; (void)view; (void)projection;
 #endif
 }
 
@@ -169,7 +179,7 @@ void threert_fx_encode(void *scaler, bool denoise, void *command, bool reset, ui
 void *threert_fg_create(void *device, void *scaler, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, int32_t *why) {
     @autoreleasepool {
         *why = 1;
-#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+#if THREERT_HAS_METALFX && __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
         if (@available(macOS 26, iOS 26, *)) {
             NSBundle *framework = [NSBundle bundleWithPath:@"/System/Library/Frameworks/MetalFX.framework"];
             if (![framework load]) return NULL;
@@ -200,12 +210,12 @@ void *threert_fg_create(void *device, void *scaler, uint32_t iw, uint32_t ih, ui
     }
 }
 
-void threert_fg_release(void *interpolator) { CFRelease(interpolator); }
+void threert_fg_release(void *interpolator) { if (interpolator) CFRelease(interpolator); }
 
 void threert_fg_encode(void *interpolator, void *command, void *cur_color, void *prev_color, void *depth, void *motion,
                        void *output, bool reset, float dt, float near_z, float far_z, float fov_deg, float aspect,
                        float jx, float jy) {
-#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+#if THREERT_HAS_METALFX && __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
     if (@available(macOS 26, iOS 26, *)) {
         @autoreleasepool {
             id<MTLFXFrameInterpolator> fi = (__bridge id<MTLFXFrameInterpolator>)interpolator;

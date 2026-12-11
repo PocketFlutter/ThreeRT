@@ -1,0 +1,4 @@
+module ThreeRTClientFFI {
+    header "threert_client.h"
+    export *
+}

@@ -44,7 +44,7 @@ pub mod userfiles;
 #[cfg(test)]
 mod units_cost;
 pub mod texpack;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "window"))]
 pub mod view;
 pub mod physics;
 pub mod pipeline_cache;
