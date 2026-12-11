@@ -73,7 +73,7 @@ jobs:
           # The native WebGPU renderer (webgpu/), shared runtime (runtime/), build CLI, and size/isolation gate.
           job webgpu '^(runtime/|webgpu/|tools/(build\.ts|check-webgpu-gate\.ts)|package(-lock)?\.json$|rust-toolchain\.toml$)'
           # Open-source Apple clients (clients/cli, clients/ffi, clients/macos, clients/ios) and runtime/renderer dependencies.
-          job clients '^(clients/|renderer/|runtime/|packages/|showcase/|package(-lock)?\.json$|rust-toolchain\.toml$)'
+          job clients '^(clients/|renderer/|runtime/|packages/|showcase/|tools/package-apple\.ts$|package(-lock)?\.json$|rust-toolchain\.toml$)'
 
   ts:
     name: "ts: typecheck, tests"
@@ -287,6 +287,7 @@ jobs:
       - run: node --test clients/cli/test/*.test.ts
       - run: npm run threert -- check showcase/hello/hello.game.ts
       - run: npm run threert -- pack showcase/hello/hello.game.ts -o out/ci-hello-pkg
+      - run: node tools/package-apple.ts --dry-run
       - run: rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
       - uses: actions/cache@v6
         with:

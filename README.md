@@ -212,7 +212,13 @@ The project started inside another repository and was extracted on 2026-11-10; P
 
 ## Licence and credits
 
-ThreeRT is under the [MIT licence](LICENSE). The open-source Apple developer CLI (`clients/cli`), shared Rust C-ABI bridge (`clients/ffi`), native macOS client (`clients/macos` — `ThreeRT.app`), and native iOS client (`clients/ios` — `ThreeRT-iOS.app`) are included in this repository under the MIT licence. Build `ThreeRT.app` on Apple Silicon macOS with `./clients/macos/build.sh --build-ffi --test` and `ThreeRT-iOS.app` for iOS Simulator with `./clients/ios/build.sh --build-ffi --test` (requires Xcode 16+ and XcodeGen).
+ThreeRT is under the [MIT licence](LICENSE). The open-source Apple developer CLI (`clients/cli`), shared Rust C-ABI bridge (`clients/ffi`), native macOS client (`clients/macos` — `ThreeRT.app`), and native iOS client (`clients/ios` — `ThreeRT-iOS.app`) are included in this repository under the MIT licence:
+
+- **`clients/cli` (`threert`)**: Developer CLI (`create`, `dev`, `check`, `pack`, `state`, `event`, `click`, `key`, `shot`) for scaffolding projects, serving live-reload `threert/1` packages with terminal QR codes, and inspecting headless sessions. Run `npm run threert -- check showcase/hello/hello.game.ts` or `npm run threert -- dev`.
+- **`clients/ffi` (`threert-client-ffi`)**: Shared Rust C-ABI static library (`threert_client.h`) bridging `CAMetalLayer` viewports on macOS (`aarch64-apple-darwin`) and iOS (`aarch64-apple-ios`, `aarch64-apple-ios-sim`).
+- **`clients/macos` (`ThreeRT.app`)**: Native macOS 14+ Apple Silicon SwiftUI + AppKit `CAMetalLayer` client with local `threert dev` discovery, Showcase library, `threert://` & `threerts://` URL schemes, and `Install threert` CLI installer. Build & test: `./clients/macos/build.sh --build-ffi --test`.
+- **`clients/ios` (`ThreeRT-iOS.app`)**: Native iOS 17+ SwiftUI + UIKit `CAMetalLayer` client with built-in QR scanner, `threert://` deep links, multi-touch orbit/pan/zoom/tap, and live-reload support. Build & test (iOS Simulator): `./clients/ios/build.sh --build-ffi --test`.
+- **Packaging (`tools/package-apple.ts`)**: Run `node tools/package-apple.ts --dry-run` to validate and pack all `showcase/cases.json` examples as `threert/1` packages, or `node tools/package-apple.ts --macos --ios` to build `.app` / `.dmg` distribution artifacts (requires Apple Silicon macOS, Xcode 16+, and XcodeGen).
 
 The assets are not in the repository; `bun scripts/setup.ts` fetches them. Third-party content keeps its own terms, listed in [`docs/ASSETS.md`](docs/ASSETS.md):
 
