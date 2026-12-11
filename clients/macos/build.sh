@@ -35,14 +35,21 @@ xcodebuild build \
   -configuration Release \
   -destination 'platform=macOS,arch=arm64' \
   -derivedDataPath "$SCRIPT_DIR/.build" \
-  CODE_SIGNING_ALLOWED=NO
+  CODE_SIGN_IDENTITY="-" \
+  CODE_SIGNING_REQUIRED=NO \
+  AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+test -x "$SCRIPT_DIR/.build/Build/Products/Release/ThreeRT.app/Contents/MacOS/ThreeRT"
 
 if [[ "$RUN_TESTS" -eq 1 ]]; then
   echo "==> Running ThreeRTTests..."
   xcodebuild test \
     -project "$SCRIPT_DIR/ThreeRT.xcodeproj" \
     -scheme ThreeRT \
+    -configuration Release \
     -destination 'platform=macOS,arch=arm64' \
     -derivedDataPath "$SCRIPT_DIR/.build" \
-    CODE_SIGNING_ALLOWED=NO
+    CODE_SIGN_IDENTITY="-" \
+    CODE_SIGNING_REQUIRED=NO \
+    AD_HOC_CODE_SIGNING_ALLOWED=YES
 fi

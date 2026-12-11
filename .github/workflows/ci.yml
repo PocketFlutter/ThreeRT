@@ -314,15 +314,7 @@ jobs:
       - name: Build and test macOS client (ThreeRT.app)
         run: |
           command -v xcodegen >/dev/null || brew install xcodegen
-          cd clients/macos
-          xcodegen generate
-          xcodebuild test \
-            -project ThreeRT.xcodeproj \
-            -scheme ThreeRT \
-            -configuration Release \
-            -destination 'platform=macOS,arch=arm64' \
-            -derivedDataPath .build \
-            CODE_SIGNING_ALLOWED=NO
+          ./clients/macos/build.sh --test
 
   # The check to read before merging (`gh pr checks <n>`: `threert`).
   threert:

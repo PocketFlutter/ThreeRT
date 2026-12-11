@@ -12,9 +12,10 @@ settings:
     ONLY_ACTIVE_ARCH: YES
     SWIFT_VERSION: "5.10"
     MACOSX_DEPLOYMENT_TARGET: "14.0"
-    CODE_SIGNING_ALLOWED: NO
+    ENABLE_TESTABILITY: YES
     CODE_SIGNING_REQUIRED: NO
-    CODE_SIGN_IDENTITY: ""
+    CODE_SIGN_IDENTITY: "-"
+    AD_HOC_CODE_SIGNING_ALLOWED: YES
 
 targets:
   ThreeRT:
@@ -64,13 +65,16 @@ targets:
     type: bundle.unit-test
     platform: macOS
     sources:
+      - path: Sources
+        excludes:
+          - "ThreeRTApp.swift"
       - path: Tests
-    dependencies:
-      - target: ThreeRT
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.threert.ThreeRTTests
         GENERATE_INFOPLIST_FILE: YES
+        BUNDLE_LOADER: ""
+        TEST_HOST: ""
         HEADER_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../ffi/include"
         SWIFT_INCLUDE_PATHS:
@@ -80,6 +84,23 @@ targets:
         OTHER_LDFLAGS:
           - "-lthreert_client_ffi"
           - "-lc++"
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: AppKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
+      - sdk: ImageIO.framework
+      - sdk: IOSurface.framework
+      - sdk: IOKit.framework
+      - sdk: JavaScriptCore.framework
+      - sdk: CoreFoundation.framework
+      - sdk: Foundation.framework
 
 schemes:
   ThreeRT:

@@ -1,7 +1,19 @@
 import XCTest
-@testable import ThreeRT
 
 final class ThreeRTTests: XCTestCase {
+    @MainActor
+    func testEngineSessionFFILifecycleAndInitialState() {
+        let session = EngineSession()
+        XCTAssertFalse(session.isLoaded)
+        XCTAssertNil(session.activeURL)
+        XCTAssertNil(session.lastError)
+        session.orbit(deltaYaw: 0.1, deltaPitch: -0.05)
+        session.pan(dx: 4.0, dy: -2.0)
+        session.zoom(delta: 12.0)
+        session.closeScene()
+        XCTAssertFalse(session.isLoaded)
+    }
+
     func testURLParserRejectsEmptyInput() {
         XCTAssertThrowsError(try ThreeRTURLParser.parse("   ")) { err in
             XCTAssertEqual(err as? ThreeRTURLParserError, .empty)
