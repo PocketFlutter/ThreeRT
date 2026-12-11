@@ -1,0 +1,92 @@
+name: ThreeRT
+options:
+  bundleIdPrefix: dev.threert
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    SWIFT_VERSION: "5.10"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+
+targets:
+  ThreeRT:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.threert.ThreeRT
+        PRODUCT_NAME: ThreeRT
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../ffi/include"
+        SWIFT_INCLUDE_PATHS:
+          - "$(PROJECT_DIR)/../ffi/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../ffi/target/aarch64-apple-darwin/release"
+        OTHER_LDFLAGS:
+          - "-lthreert_client_ffi"
+          - "-lc++"
+        ENABLE_HARDENED_RUNTIME: NO
+        LD_RUNPATH_SEARCH_PATHS:
+          - "@executable_path/../Frameworks"
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: AppKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
+      - sdk: ImageIO.framework
+      - sdk: IOSurface.framework
+      - sdk: IOKit.framework
+      - sdk: JavaScriptCore.framework
+      - sdk: CoreFoundation.framework
+      - sdk: Foundation.framework
+
+  ThreeRTTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: ThreeRT
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.threert.ThreeRTTests
+        GENERATE_INFOPLIST_FILE: YES
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../ffi/include"
+        SWIFT_INCLUDE_PATHS:
+          - "$(PROJECT_DIR)/../ffi/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../ffi/target/aarch64-apple-darwin/release"
+        OTHER_LDFLAGS:
+          - "-lthreert_client_ffi"
+          - "-lc++"
+
+schemes:
+  ThreeRT:
+    build:
+      targets:
+        ThreeRT: all
+        ThreeRTTests: [test]
+    test:
+      targets:
+        - name: ThreeRTTests

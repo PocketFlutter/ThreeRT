@@ -20,3 +20,7 @@ target/
 
 # Claude Code harness state (skills under .claude/skills are committed)
 .claude/*.lock
+
+# Generated Apple Xcode projects and build intermediates
+clients/*/*.xcodeproj/
+clients/*/.build/

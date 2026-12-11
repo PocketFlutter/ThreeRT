@@ -311,6 +311,18 @@ jobs:
           test -f clients/ffi/target/aarch64-apple-ios/release/libthreert_client_ffi.a
           test -f clients/ffi/target/aarch64-apple-ios-sim/release/libthreert_client_ffi.a
       - run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version && xcrun --sdk iphonesimulator --show-sdk-version
+      - name: Build and test macOS client (ThreeRT.app)
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          cd clients/macos
+          xcodegen generate
+          xcodebuild test \
+            -project ThreeRT.xcodeproj \
+            -scheme ThreeRT \
+            -configuration Release \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath .build \
+            CODE_SIGNING_ALLOWED=NO
 
   # The check to read before merging (`gh pr checks <n>`: `threert`).
   threert:
