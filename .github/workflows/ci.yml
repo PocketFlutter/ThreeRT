@@ -30,6 +30,7 @@ jobs:
       wasm: ${{ steps.paths.outputs.wasm }}
       web: ${{ steps.paths.outputs.web }}
       webgpu: ${{ steps.paths.outputs.webgpu }}
+      clients: ${{ steps.paths.outputs.clients }}
     steps:
       # Each job's inputs, as patterns on the paths a PR changes (the old and the new path of a rename). A change to the
       # workflows, a PR of 3,000 files or more (the most the API lists) and any event other than a PR run every job.
@@ -71,6 +72,8 @@ jobs:
           job web '^(renderer/|presets/|games/|packages/|tools/(web-engine\.ts|bundle-game\.ts|lib/)|package(-lock)?\.json$|rust-toolchain\.toml$)'
           # The native WebGPU renderer (webgpu/), shared runtime (runtime/), build CLI, and size/isolation gate.
           job webgpu '^(runtime/|webgpu/|tools/(build\.ts|check-webgpu-gate\.ts)|package(-lock)?\.json$|rust-toolchain\.toml$)'
+          # Open-source Apple clients (clients/cli, clients/ffi, clients/macos, clients/ios) and runtime/renderer dependencies.
+          job clients '^(clients/|renderer/|runtime/|packages/|showcase/|package(-lock)?\.json$|rust-toolchain\.toml$)'
 
   ts:
     name: "ts: typecheck, tests"
@@ -267,9 +270,29 @@ jobs:
       - run: node tools/build.ts --renderer webgpu
       - run: node tools/check-webgpu-gate.ts --render
 
+  clients-apple:
+    name: "apple clients (macOS & iOS): CLI, package check, Apple Rust/Xcode toolchain"
+    needs: changes
+    if: needs.changes.outputs.clients == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: tsc -p clients/cli
+      - run: node --test clients/cli/test/*.test.ts
+      - run: npm run threert -- check showcase/hello/hello.game.ts
+      - run: npm run threert -- pack showcase/hello/hello.game.ts -o out/ci-hello-pkg
+      - run: rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
+      - run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version && xcrun --sdk iphonesimulator --show-sdk-version
+
   # The check to read before merging (`gh pr checks <n>`: `threert`).
   threert:
-    needs: [changes, ts, renderer, voxel, physics, wasm, web, webgpu, webgpu-linux]
+    needs: [changes, ts, renderer, voxel, physics, wasm, web, webgpu, webgpu-linux, clients-apple]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
