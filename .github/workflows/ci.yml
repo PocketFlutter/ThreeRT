@@ -283,7 +283,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: tsc -p clients/cli
+      - run: ./node_modules/.bin/tsc -p clients/cli
       - run: node --test clients/cli/test/*.test.ts
       - run: npm run threert -- check showcase/hello/hello.game.ts
       - run: npm run threert -- pack showcase/hello/hello.game.ts -o out/ci-hello-pkg
