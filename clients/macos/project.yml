@@ -58,6 +58,7 @@ targets:
       - sdk: IOSurface.framework
       - sdk: IOKit.framework
       - sdk: JavaScriptCore.framework
+      - sdk: Carbon.framework
       - sdk: CoreFoundation.framework
       - sdk: Foundation.framework
 
@@ -99,6 +100,7 @@ targets:
       - sdk: IOSurface.framework
       - sdk: IOKit.framework
       - sdk: JavaScriptCore.framework
+      - sdk: Carbon.framework
       - sdk: CoreFoundation.framework
       - sdk: Foundation.framework
 

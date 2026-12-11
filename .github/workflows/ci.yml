@@ -298,12 +298,14 @@ jobs:
           key: cargo-${{ runner.os }}-clients-ffi-${{ hashFiles('clients/ffi/Cargo.toml', 'renderer/Cargo.lock') }}
           restore-keys: |
             cargo-${{ runner.os }}-clients-ffi-
-      - run: cd clients/ffi && cargo test --release
-      - run: cd clients/ffi && cargo build --release --target aarch64-apple-darwin
+      - run: cd clients/ffi && MACOSX_DEPLOYMENT_TARGET=14.0 cargo test --release
+      - run: cd clients/ffi && MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --target aarch64-apple-darwin
       - run: |
+          export IPHONEOS_DEPLOYMENT_TARGET=17.0
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)"
           cd clients/ffi && cargo build --release --target aarch64-apple-ios
       - run: |
+          export IPHONEOS_DEPLOYMENT_TARGET=17.0
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim="-isysroot $(xcrun --sdk iphonesimulator --show-sdk-path)"
           cd clients/ffi && cargo build --release --target aarch64-apple-ios-sim
       - run: |

@@ -22,7 +22,7 @@ done
 
 if [[ "$BUILD_FFI" -eq 1 || ! -f "$FFI_LIB" ]]; then
   echo "==> Building threert-client-ffi (aarch64-apple-darwin)..."
-  (cd "$FFI_DIR" && cargo build --release --target aarch64-apple-darwin)
+  (cd "$FFI_DIR" && MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --target aarch64-apple-darwin)
 fi
 
 echo "==> Generating ThreeRT.xcodeproj with xcodegen..."
