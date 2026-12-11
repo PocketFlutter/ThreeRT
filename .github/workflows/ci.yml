@@ -317,6 +317,10 @@ jobs:
         run: |
           command -v xcodegen >/dev/null || brew install xcodegen
           ./clients/macos/build.sh --test
+      - name: Build and test iOS client (ThreeRT-iOS.app)
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          ./clients/ios/build.sh --test
 
   # The check to read before merging (`gh pr checks <n>`: `threert`).
   threert:

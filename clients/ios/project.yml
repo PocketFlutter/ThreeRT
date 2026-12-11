@@ -1,0 +1,113 @@
+name: ThreeRT-iOS
+options:
+  bundleIdPrefix: dev.threert
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    SWIFT_VERSION: "5.10"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_TESTABILITY: YES
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    AD_HOC_CODE_SIGNING_ALLOWED: YES
+
+targets:
+  ThreeRT-iOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.threert.ThreeRTiOS
+        PRODUCT_NAME: ThreeRT-iOS
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../ffi/include"
+        SWIFT_INCLUDE_PATHS:
+          - "$(PROJECT_DIR)/../ffi/include"
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]":
+          - "$(PROJECT_DIR)/../ffi/target/aarch64-apple-ios/release"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
+          - "$(PROJECT_DIR)/../ffi/target/aarch64-apple-ios-sim/release"
+        OTHER_LDFLAGS:
+          - "-lthreert_client_ffi"
+          - "-lc++"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "@executable_path/Frameworks"
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: UIKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
+      - sdk: ImageIO.framework
+      - sdk: IOSurface.framework
+      - sdk: CoreFoundation.framework
+      - sdk: Foundation.framework
+
+  ThreeRTiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Sources
+        excludes:
+          - "ThreeRTiOSApp.swift"
+      - path: Tests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.threert.ThreeRTiOSTests
+        GENERATE_INFOPLIST_FILE: YES
+        BUNDLE_LOADER: ""
+        TEST_HOST: ""
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../ffi/include"
+        SWIFT_INCLUDE_PATHS:
+          - "$(PROJECT_DIR)/../ffi/include"
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]":
+          - "$(PROJECT_DIR)/../ffi/target/aarch64-apple-ios/release"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
+          - "$(PROJECT_DIR)/../ffi/target/aarch64-apple-ios-sim/release"
+        OTHER_LDFLAGS:
+          - "-lthreert_client_ffi"
+          - "-lc++"
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: UIKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
+      - sdk: ImageIO.framework
+      - sdk: IOSurface.framework
+      - sdk: CoreFoundation.framework
+      - sdk: Foundation.framework
+
+schemes:
+  ThreeRT-iOS:
+    build:
+      targets:
+        ThreeRT-iOS: all
+        ThreeRTiOSTests: [test]
+    test:
+      targets:
+        - name: ThreeRTiOSTests

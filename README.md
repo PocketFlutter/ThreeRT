@@ -212,7 +212,7 @@ The project started inside another repository and was extracted on 2026-11-10; P
 
 ## Licence and credits
 
-ThreeRT is under the [MIT licence](LICENSE). The open-source Apple developer CLI (`clients/cli`), shared Rust C-ABI bridge (`clients/ffi`), and native macOS client (`clients/macos` — `ThreeRT.app`) are included in this repository under the MIT licence. Build `ThreeRT.app` on Apple Silicon macOS with `./clients/macos/build.sh --build-ffi --test` (requires Xcode 16+ and XcodeGen).
+ThreeRT is under the [MIT licence](LICENSE). The open-source Apple developer CLI (`clients/cli`), shared Rust C-ABI bridge (`clients/ffi`), native macOS client (`clients/macos` — `ThreeRT.app`), and native iOS client (`clients/ios` — `ThreeRT-iOS.app`) are included in this repository under the MIT licence. Build `ThreeRT.app` on Apple Silicon macOS with `./clients/macos/build.sh --build-ffi --test` and `ThreeRT-iOS.app` for iOS Simulator with `./clients/ios/build.sh --build-ffi --test` (requires Xcode 16+ and XcodeGen).
 
 The assets are not in the repository; `bun scripts/setup.ts` fetches them. Third-party content keeps its own terms, listed in [`docs/ASSETS.md`](docs/ASSETS.md):
 
