@@ -190,6 +190,7 @@ export async function createHeadlessSession(target?: string, options: CheckOptio
     particleFunction() {},
     particleProgram() {},
     particlesSpawn() {},
+    particleData() {},
     volumeFunction() {},
     postFunction() {},
     physics(op: string) {
