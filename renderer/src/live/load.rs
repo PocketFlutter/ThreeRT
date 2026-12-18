@@ -15,6 +15,8 @@ pub(super) struct LoadedScene {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) dynamic_verts: (u32, u32),
     pub(super) skins: Vec<(Vec<crate::skin::SkinCorner>, Vec<[u32; 3]>)>,
+    /// The morph targets those vertices name (`scene::Scene::morphs`).
+    pub(super) morphs: crate::skin::MorphTable,
     /// Software traversal with units: the shape of each skin source's meshes' trees (`scene::Scene::skin_trees`): a
     /// new pose takes a tree's boxes again from its vertices as posed (live/edits.rs `repose_skinned`).
     pub(super) skin_trees: Vec<Vec<crate::bvh::GpuNode>>,
@@ -59,6 +61,9 @@ pub(super) struct LoadedScene {
     pub(super) translucent_mats: Vec<u32>,
     /// The functions of those materials the scene's kernel was made with (`LiveCore::remake_functions`).
     pub(super) translucent_used: std::collections::BTreeSet<i32>,
+    /// The functions of the materials that emit (`scene::emitting_functions`) the scene's kernel was made with: its
+    /// emitter sampling has those alone.
+    pub(super) emitting_used: std::collections::BTreeSet<i32>,
     /// The scene's volume functions (name, code, helpers), each at its number: the build's by name, one that came
     /// while the scene runs after them (`set_volume_functions`).
     pub(super) volume_fns: Vec<(String, String, String)>,
@@ -162,6 +167,7 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     let volume_fns = sc.volume_fns.clone();
     let translucent_mats = sc.translucent_mats();
     let translucent_used = translucent_mats.iter().filter_map(|&m| sc.materials.get(m as usize)).map(|m| m.tex1[3] - 1).filter(|&f| f >= 0).collect();
+    let emitting_used = scene::emitting_functions(&sc.materials);
     // (The light tree is the tables' by now: its nodes from there.)
     // (The codes the upload writes with the list: `write_emitters` sends those that change after.)
     let codes_sent: Vec<u32> = prep.gpu_emitter_tris.iter().map(|t| t.code).collect();
@@ -183,6 +189,10 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         let _ = g.kernel_pass(&up.kernel, "media_train");
         let _ = g.kernel_pass(&up.kernel, "media_composite");
     }
+    // (And the fog's cells where its fog scatters light.)
+    if up.kernel.features & gpu::F_VOLUME != 0 {
+        let _ = g.kernel_pass(&up.kernel, "fog_cells");
+    }
     let env = Environment {
         sky: SkyState { map: (prep.env.width, prep.env.height), altitude: sky_altitude(&sc.sky).unwrap_or(sc.camera.position.y.max(0.0)), floor: prep.env_nee_floor, cover: sc.environment.cloud_cover, worker: None },
         settings: sc.environment.clone(),
@@ -202,6 +212,7 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     // (The vertices and the indices themselves are the GPU's now.)
     let ix = std::mem::take(&mut sc.indexed);
     let (vertices, dynamic_verts, skins) = (ix.vertices.len(), ix.dynamic, ix.skins);
+    let morphs = std::mem::take(&mut sc.morphs);
     let (sections, rows) = (std::mem::take(&mut sc.sections), std::mem::take(&mut sc.rows));
     let cutout_runs = std::mem::take(&mut sc.cutout_runs);
     let mut gpu_instances = std::mem::take(&mut sc.gpu_instances);
@@ -277,5 +288,5 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         verts: Holes::new(vertices, vertices + room.tris * 3),
         free_skinned: vec![],
     };
-    Ok((LoadedScene { timings, triangles, extent, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
+    Ok((LoadedScene { timings, triangles, extent, pool_tris, dynamic_verts, skins, morphs, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, emitting_used, volume_fns, edit, codes_sent }, view, env))
 }

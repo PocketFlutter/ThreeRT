@@ -24,12 +24,16 @@ export interface EngineExports {
   voxelFrame(dt: number): string;
   readAsset(path: string, offset?: number, length?: number): Uint8Array;
   preloadModel(uri: string, nodeSets?: string): boolean;
+  modelInfo(uri: string): string;
+  modelClip(uri: string, clip: string): string;
+  modelPose(uri: string, d: string): Float32Array;
   geometry(id: number, p: Float32Array, n: Float32Array, uv: Float32Array, idx: Uint32Array, groups?: Uint32Array | null, colors?: Float32Array | null): void;
   texture(id: number, d: string, data?: Uint8Array | null): void;
   shader(name: string, code: string, helpers: string): void;
   particleFunction(name: string, code: string, helpers: string): void;
   particleProgram(name: string, emit: string, update: string, helpers: string): void;
   particlesSpawn(id: number, data: Float32Array): void;
+  particleData(id: number, rows: number, data: Float32Array): void;
   gridProgram(name: string, code: string, helpers: string): void;
   densityGrid(id: number, d: string, data?: Float32Array | null): void;
   gridSources(id: number, data: Float32Array): void;
@@ -94,12 +98,16 @@ export function webEngine(w: EngineExports): WebEngine {
     voxelFrame: (dt) => w.voxelFrame(dt),
     readAsset: (path, offset, length) => w.readAsset(path, offset, length).buffer as ArrayBuffer,
     preloadModel: (uri, nodeSets) => w.preloadModel(uri, nodeSets),
+    modelInfo: (uri) => w.modelInfo(uri),
+    modelClip: (uri, clip) => w.modelClip(uri, clip),
+    modelPose: (uri, d) => w.modelPose(uri, json(d)),
     geometry: (id, p, n, uv, idx, groups, colors) => w.geometry(id, p, n, uv, idx, groups, colors),
     texture: (id, d, data) => w.texture(id, json(d), data),
     shader: (name, code, helpers) => w.shader(name, code, helpers),
     particleFunction: (name, code, helpers) => w.particleFunction(name, code, helpers),
     particleProgram: (name, emit, update, helpers) => w.particleProgram(name, emit, update, helpers),
     particlesSpawn: (id, data) => w.particlesSpawn(id, data),
+    particleData: (id, rows, data) => w.particleData(id, rows, data),
     gridProgram: (name, code, helpers) => w.gridProgram(name, code, helpers),
     densityGrid: (id, d, data) => w.densityGrid(id, json(d), data),
     gridSources: (id, data) => w.gridSources(id, data),

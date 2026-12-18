@@ -2796,6 +2796,196 @@ The queries past a cutout that are left (about 1.3 ms of that view) want what th
 micromaps in the acceleration structure, or a first hit that is rasterised. The twelve clips against offline were
 not run. Not checked on Vulkan, nor in a browser (both of its modules build).
 
+**The fog's scattered light has a volume of its own (2026-12-12, after it).** A night street in fog (a hundred
+lamps, signs on every front: 1.2 M triangles, 100 lights, 16 k emissive triangles; an M4, 1280 x 720, render scale
+0.5 unless said) showed two wrongs of one cause. The light the fog scatters towards the camera on a camera ray's
+way (`fog_scatter`: one scatter point a ray) was part of the surface's diffuse signal, the last of the fog's three
+parts still there (the entry of 2026-11-26 took the ambient light out, and named a volume for this one).
+
+- Where the output is composed from its own guides, a sky pixel takes no lighting from the traced grid and had none
+  of the fog's: between the towers the picture read 3.6 of 255 at half the render scale where the frame at scale 1
+  had 42.6.
+- At every scale the filters divided it by the traced sample's albedo, filtered it with the irradiance and
+  multiplied by the pixel's albedo. Haze took the wall's texture, and a wrong level with it: a wall of stripes
+  (albedo 0.9 and 0.1, three pixels each) that no light reaches, with lit fog before it, read 0.2075 nits at
+  scale 1 and 0.2461 at half scale for 0.1444. In the street a brick front that is mostly haze looked like a clear
+  wall.
+
+It is kept in a volume of the view's own now (RUNTIME.md "The fog's volume"): the frustum in cells (tiles of 16
+output pixels, 48 slices by the square of the slice, to the fog's range or 128 m), a quarter of them lit a frame by
+a kernel pass (`fog_cells`: a jittered point, the lights with their shadow rays, the phase toward the camera), a
+history a cell fetched where the cell was under the previous camera, each column summed from the camera outward
+with the fog's transmittance, and the sum read at each pixel's own distance: before the sky as before a wall, with
+no albedo in it. Where a frame's lighting is filtered and composed, no camera ray samples the fog.
+
+- Tests: `fog/scatter-sky` (the fog's light before a wall against before the sky), `fog/scatter-sky-radiance` (its
+  level: 0.3183 nits) and `fog/scatter-stripes`, each offline, live, and at half the render scale
+  (`compose/fog-scatter-*-live`). Before: four of the six live ones fail; now 0.4636 for 0.4609, 0.3183, and
+  0.1449 for 0.1444, at either scale.
+- The frame: 34.5 -> 31.6 ms (four views 32.5 - 34.9 -> 30.3 - 33.1), and at scale 1 102.8 - 109.6 -> 89.0 - 98.3.
+  The camera rays' samples of the fog were 3.8 ms of the paths' 9.5 (half the tiles, 33 ns a sample); the cells'
+  light is 0.85 ms and the volume's three passes 0.27, whatever the scale.
+- At rest the haze changes from frame to frame as the picture around it does (four regions of the street, of 255:
+  1.05, 1.30, 1.04, 1.08; the same picture with its fog in the surface's signal cannot be compared: its sky had
+  none).
+- Unit suite 349, render suite 299 (nine new; the two that fail, `compose/lamps-still-live` and
+  `light/many-shadowed-live`, fail on main with the same numbers), the fog's tests under software traversal too.
+
+What the offline render has for this, and why the street's pictures are not held to it. A camera ray's sample of
+the fog is clamped at a fiftieth of the paths' firefly clamp (62 nits under the street's preset; "a fog point next
+to a bright sign is rare and huge"). With the clamp taken out of a build, the offline render's haze was brighter
+by a tenth to a quarter of the picture's value: between the towers 45.9 -> 61.0 of 255, a far tower 55.8 -> 72.2,
+the picture's upper half 73.2 -> 84.4; the volume reads 62.8, 71.1 and 83.9. Against that render the volume's
+four views differ by 3.6 / 1.9 / 4.4 / 4.6 (mean of the blurred picture above the road), against the render as it
+is by 11.5 / 7.7 / 7.1 / 11.8. The fog's tests are lit by a sun of 4 lux, under the clamp, and agree with both. A
+cell's sample is not shown: it is one of its history's, its neighbours', and of the forty-eight of its column, so
+its bound is on what the cell gives a pixel through the fog of its slice, and a lamp's inverse-square spike is
+taken out where it arises (the light softened by the cell's size).
+
+Built first, measured, and replaced by the volume: the same light as a signal on the screen. A record a traced
+pixel of the camera ray's sample; a grid of half the traced one, a history of 16 sampled frames fetched where the
+texel's surface was; spread among texels at a like distance by a 5 x 5 kernel at steps of 1, 2 and 4; added by the
+pixel's distance. It passed the same tests and took the two wrongs away; its history is tied to a surface (what a
+turning camera brings in had to be covered by the wide spreading: with 5 x 5 alone the entering side was noise for
+some thirty frames), a thing thinner than a texel took the haze behind it, and it kept the camera rays' samples and
+their clamp: 4.2 ms where the volume is 1.1, and against the unclamped render 13.0 / 8.1 / 9.6 / 11.8.
+
+Found on the way, each measured.
+- The volume's first form showed single cells as coloured spots about the signs: a cell's few samples are of
+  points next to a lamp or far from it. Both shadow rays a sample (the local lights' and an emissive point's,
+  where a camera ray's sample takes one of the two) and the cells smoothed across columns took them away; sixteen
+  emissive candidates for four cost three times the pass (2.5 ms for 0.8) and showed nothing more.
+- Past the volume's reach the fog was first left out: the level before the sky read 0.2956 for 0.3183 in the test
+  (the fog beyond 128 m). The fog there is taken to be lit as the column's last cell.
+- The engine's media as the haze (a medium over the street: the cache's volume voxels, eight jittered steps a
+  camera ray): the frame 31.4 ms, the haze at rest changing 2.9 of 255 a frame against 1.1. Eight steps and
+  voxels of 0.08 of their distance are too few and too coarse for a view full of small lamps.
+- The offline render's own denoiser puts the albedo's texture on the fog's light as the live filters did (a brick
+  front's fine detail 1.19 of the surface's own denoised, 0.61 without). A reference for anything in fog is
+  rendered with `--no-denoise`.
+- A sky of a few tenths of a nit is sampled as a light by every path: 1.4 ms of the paths here.
+
+Not done. The camera ray's sample of the fog, which the offline render and the raw-signal reconstructions keep,
+still has its clamp and its spike: a distance sampled by the lamps' places and a least radius for a lamp would let
+the clamp go; the offline denoiser still takes the fog's light with the surface's. A lamp that moves has its glow
+follow in the history's length (24 frames while the lighting changes). A cell lit on one side of a thin wall
+lights the fog on the other. Reflections have the fog's attenuation and ambient light, not this; translucent
+particles are lit by the cache's voxels, not by it. The cells behind what the picture shows are lit like the rest.
+Not checked on Vulkan, nor in a browser (both of its modules build).
+
+**A joint denoiser has the fog's light as its overlay (2026-12-13, after it).** The entry above left the camera
+rays' samples of the fog with the reconstructions that take the raw signal. Under MetalFX's denoised scaler a night
+street in fog (an M4, 1280 x 720, render scale 0.5) showed what that costs: the far fronts in speckle (their change
+from frame to frame 11 to 13 of 255 where the built-in reconstruction has 4 to 5), a walker forty metres off
+dissolved in it, and the haze mostly gone (between the towers 21 of 255 for 63): a sample next to a sign is rare
+and bright, and that denoiser does not gather it. The street without its fog had none of the speckle. Before the
+sky, which is that denoiser's overlay and is not denoised at all, the samples showed as they are: at one sample a
+frame the same half of the tiles has one every frame, so a tile read twice the fog's light and the next one none
+(`fog/scatter-sky-radiance-joint-live`, one 8 x 8 block: 0.6026 for 0.3183).
+
+Under a joint denoiser the fog's light is the volume's now too: no camera ray samples it, `compose` keeps the
+sample's share beside the sample, and `rc_joint_inputs` hands it over as overlay (premultiplied: added over the
+surface the provider denoises; with the sky where the sky is the overlay). `off` keeps the camera ray's sample.
+
+- The street: between the towers 21 -> 64 of 255 (built-in 63), a far tower 41 -> 72 (72), the far street's end
+  91 -> 117 (115); the far fronts' change from frame to frame 11.2 / 12.9 / 13.2 -> 6.9 / 8.0 / 10.1 (built-in 3.8 /
+  3.8 / 5.3; the provider's picture is the sharper one, and a walking camera moves what is sharp).
+- The frame's passes, each timed, 29.5 - 31.3 -> 26.9 - 29.3 ms over four views (the paths 10.2 -> 6.8: the camera
+  rays' samples; the volume's three passes 0.5). In a window the frame is 29.0 ms with the provider's own time in it.
+- Tests: `fog/scatter-sky-joint-live` (before a black wall: 0.4614 for 0.4609), `fog/scatter-sky-radiance-joint-live`
+  (0.3184), `fog/scatter-stripes-joint-live` (0.1488 for 0.1444). Where the platform has no such denoiser they run
+  under the built-in reconstruction.
+- Found on the way: before an upright white wall that denoiser read a sixth over (0.5352 for the ratio 0.4609;
+  handed the whole frame as overlay 0.4639). Of the sun's disc the upper half grazes such a wall, a thousandth of
+  a nit in rare samples, and the denoiser makes 0.023 nits of them. Its own, not the fog's: the test's wall is black.
+
+Not done: a provider of another vendor was not run (the overlay's colour is taken to be premultiplied, as MetalFX
+takes it).
+
+**Generated frames are shown by the display's clock (2026-12-13, after it).** With `frameGeneration: 2x` the
+night street of the entry above stuttered in the window with no frame dropped, and the window's title said 30
+frames a second where 15 were rendered. Measured in the window (an M4, a 60 Hz display, 1280 x 720, the camera
+walking the pavement, the builtin reconstruction; frames rendered counted by the frame counter over the clock):
+
+| | before | after |
+|---|---|---|
+| scale 0.4, 2 bounces, no generated frames | 37.3 rendered (GPU 23.5 ms) | 37.8 (23.2 ms) |
+| scale 0.4, 2 bounces, `2x` | **15.0 rendered, 30 shown** (29.3 ms) | **30.0 rendered, 60.0 shown** (26.5 ms) |
+| scale 0.4, 2 bounces, `auto` | as `2x` | 30.0 rendered, 60.0 shown |
+| scale 0.5, `2x` | 10 and 15 rendered, 20 and 30 shown (34.0 ms) | 25.1 rendered, 50.3 shown (33.7 ms) |
+| scale 0.5, `auto` | as `2x` | held: 29.8 rendered, none generated (30.7 ms) |
+| dynamic scale (it stays at its floor, 0.5), `auto` | 15.0 rendered, 30 shown (33.0 ms) | held: 29.1 rendered (31.0 ms) |
+| a Cornell box, scale 0.5, no generated frames | 56.6 rendered (14 ms) | 60.0 |
+
+At 30 rendered the frames began 33.33 ms apart on average and 35.7 at most, 406 in a row. Five causes, each
+measured, and what is done about each (RUNTIME.md "Generated frames: how they are shown"):
+
+- **The time each image stays on screen was taken from the frames' measured interval** (half of the larger of the
+  target's period and the interval). The interval is what those times make it, and a 60 Hz display rounds a time
+  up to whole refreshes, so it only grew: 33 ms, 50, 67, 100. It is half the content's period now, in whole
+  refreshes, of the target alone.
+- **The content's rate was the `--fps` asked for, 60**, with two images a frame on a 60 Hz display. It is half the
+  display's rate at most while frames are generated, and the governors (scale, bounces, samples) hold the frame to
+  that period.
+- **A drawable was taken before the frame was traced**: one of the display's three held for a frame's length with
+  nothing to show. Both are taken once the frame's work is submitted, and both presents are committed before the
+  next frame's work.
+- **One frame in flight while frames are generated** (`latency: auto`) put the CPU's part of a frame (13 ms here:
+  the game's script, the edits, recording) after the GPU's part of the frame before (25 ms): 38 ms a frame,
+  26.0 rendered and 52.0 shown with all else as it is now (`latency: on`). `auto` is two in flight now, as without
+  generated frames; `on` is one as it was.
+- **The loop's clock counted a period from each frame's start**, and a start is late by the wake's delay: 33.9 ms
+  for 33.3, so 29.0 rendered and 58.1 shown, one image a second on screen a refresh longer; and without generated
+  frames 17.7 ms for 16.7, the Cornell box's 56.6. The clock keeps due times now, and while frames are generated
+  at half the display's rate it is not asked at all: the two presents wait for the display, and the next frame is
+  begun when both are handed over.
+
+The viewer's `fps` counted presents, which is how 15 rendered frames read as 30; it counts rendered frames now,
+and `shown_fps` the images. `frameGeneration: auto` is held where the content does not hold its rate with generated
+frames (under 95 % of it over two seconds), let go once a frame and its generated one would end in the period
+with a tenth to spare, and does not run from a content rate under 30: the two rows above where it is held read
+29-30 rendered frames evenly instead of 25 with every second or third frame 50 ms long.
+
+Not done. Where a frame's GPU time is just over two refreshes and `2x` is asked for by name (the row of 33.7 ms),
+the loop waits for a drawable while the GPU has nothing to do, and 25 are rendered where the GPU's time allows
+29: presents from a thread of their own, with the last outputs kept in a ring so that a present may come after
+the next frame's passes, would let the next frame be recorded meanwhile. On a display of variable refresh the
+rendered image should follow the generated one by half the frames' measured interval; no such display was at hand
+and none of this was run on one. `latency: on` still puts the CPU's part after the GPU's (a start timed to end
+as the GPU comes free is not built). With the dynamic scale's floor at 0.5 this street's frame is 31 ms on this
+machine, over the 30 ms a generated frame is let go at, so `auto` with the dynamic scale stays held here; at 0.4
+it runs. The thresholds (95 %, a tenth, two seconds, five between changes) are set, not searched. Timed presents
+on Vulkan were not run.
+
+**A cutout the maps do not know is asked its alpha (2026-12-14, after it).** The cutouts' maps (the entry of
+2026-12-02, above) answer an emitter's shadow ray at a camera hit. A cutout without maps was opaque to those rays:
+a material whose function writes its opacity, a material or a texture edited since the maps were made, a mesh an
+edit wrote. So a card cut out by a material function let none of an emitter's light through in a live view. A card
+kept by its function where the world x is over 0.75, a 0.2 m panel of 20,000 nits above it: the plane's point the
+panel is seen from through the hole reads 2.621 nits offline (2.627 by the panel's solid angle) and read 2.5e-8
+live, under both traversals.
+
+- The rule. A map that does not know a cutout says nothing of what is there, so that cutout's alpha is asked where
+  the ray meets it, the function's too. Hardware traversal: the ray by the maps is still one query; where what
+  stopped it is a cutout whose row has no run, it starts again as a ray that asks every cutout it meets, in order
+  (trace_hw.wgsl `trace`: no query more in the source). Software traversal asks the alpha where the map says it
+  does not know (trace_units.wgsl `unit_cutout_stops`). The rays that meet such a cutout pay for it, no other.
+- Which cutouts the maps know. A map was withheld from every material with a function. It is made now where the
+  function leaves the opacity as it finds it (`cutout::map_key`, by `fn_text::writes_field`, which is what gives
+  the alpha test's dispatch its functions): the alpha is the texture's then. A function whose text comes to write
+  the opacity in an edit drops its materials' maps.
+- Measured (an M4). The point above: 2.617 live under hardware traversal, 2.618 under software.
+  `shadow/cutout-emitter-geometry-edit-live`, a card whose texture coordinates are mirrored at run time, read 0.003
+  with the card taken whole and reads 0.088 now, for 0.085 with every ray exact. Six layers of cards under a 10 m
+  panel, 1280 x 720 at half resolution, the frame's GPU time: cut out by a texture 13.96 ms before and 13.97 after
+  (by the maps, as before); cut out by a function 12.68 ms before, the floor black, and 14.42 after (the `direct`
+  pass 0.86 -> 2.54 ms; with every ray exact 16.60). A street scene with one perforated screen beside a lamp,
+  1280 x 720 at full resolution: 41.0 -> 41.6 ms a frame, and the lamp's light lies on the wall behind the screen.
+- Not done. A function that reads neither the clock nor what moves could have its map made once, by the kernel
+  itself, and its cutout would cost what a texture's does (the stack above: 2.54 against 1.79 ms in `direct`). A
+  material or a texture edited in place still loses its maps until the scene is prepared again; it is asked its
+  alpha meanwhile, where it was opaque.
+
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
 buffers' sizes and order, the bind group's entries, the dispatch grid (in two copies), and the merged layout's table.
@@ -4412,6 +4602,48 @@ dynamic-resolution floor, 60 Hz camera input.
   - Left as it was: rain ripples on a material function don't mark pixels as animated (the kernel's built-in did),
     so the live history smooths them, as it already did on `WetGroundMaterial`. A `MatOut` flag for animated
     non-emissive output would fix both.
+- Detail smaller than a pixel (2026-12-13). What the library computes (a puddle's shore, rain rings, grime, lit
+  windows, an LED screen's cells) had no counterpart of a texture's mips: where a pixel held many of them its one ray
+  showed whichever it met, and wet ground and far facades sparkled, most at a low render scale.
+  - The kernel has the pixel's footprint for material functions (`pixel_footprint`: an ellipse, across the view and
+    along it) and what a function takes over it: `fstep`, `fsmoothstep`, `fpulse`, `detail_kept`, and a long
+    footprint as up to four parts (docs/MATERIAL_FUNCTIONS.md, "Detail smaller than a pixel"). `MatIn.lod` is what
+    it was; the doc now says what that is.
+  - The library uses them: puddles (the part of the footprint under water, its shore as wide as the height runs
+    across it), ripples and `WetGroundMaterial`'s rings (they fade to flat water), grime, `SurfaceMaterial`'s windows
+    and `FacadeMaterial`'s (the wall's, the frame's and the glass's shares; lit rooms as the mean over the bays a
+    pixel holds), `LedScreenMaterial`'s cells and bars.
+  - A render test can ask both sides (`prefiltered`, tests/render/lib.ts): one ray a pixel against the converged
+    picture, and the converged picture against the same scene at eight times the resolution. Seven tests,
+    `footprint/*`, each with its region's mean pinned to what the unfiltered library converges to. On an M4, one ray
+    against many, before -> now: the LED screen 0.58 -> 0.04, the rings 0.18 -> 0.04, windows 0.55 -> 0.32, the
+    facade 0.51 -> 0.27, ripples 0.070 -> 0.051 (the same scene without rain: 0.052). Puddles and grime are on
+    rough surfaces whose own shading is noise at one ray: only the second side is asked of them.
+  - What it costs in the picture. A pixel half water and half matte ground gets the roughness between the two,
+    which reflects less along the view than half a mirror does: 5 % less light over `footprint/puddles`' ground,
+    13 % at its far end (the part under water itself is right to 0.3 %). Mixing the two lobes would not have it; a
+    material function has one. Rings that have faded have lost their slopes' spread: 3 % either way. Adding that
+    spread to the roughness was tried and was 46 % too dark: the water is flat between the rings.
+  - What it costs in time (an M4, with the next entry's change in as well): a rainy night street at 1280 x 720,
+    render scale 0.4, 0.1 to 1.4 ms a frame more on 20 to 22, the paths 0.3 to 0.5 of it; a scene without such
+    materials as before (31.7 and 31.8 ms).
+- A translucent particle thinner than a pixel (2026-12-13, after it). Live, the translucency pass has one ray a
+  pixel, through its middle (a traced pixel, below full resolution): a streak of rain thinner than that was found
+  or missed, a row of dots that came and went. A lattice of streaks a tenth of a pixel wide read 1.292 nits for
+  1.18 (1.225 at half the resolution): the lattice's luck.
+  - The particle pass draws such a particle as a pixel shows it under a tent two pixels wide: its quad two pixels
+    wide, in the plane at its depth, and the translucency pass makes it fainter by as much, most along its middle
+    (particles.wgsl `pixel_wide`, translucent.wgsl `drawn_share`). The two pixels beside a streak's line share
+    what it covers of one: 10.06 nits every row for 10.08, 1.165 over the region (1.153 at half the resolution;
+    the streaks' ends are still found or missed). A box one pixel wide was tried first: its light was right, and a
+    slanted streak was steps.
+  - A material function in that pass sees the pixel as its footprint (live without the lookups' sharpening: the
+    pass has no history to average it) and the particle's own size the way its uv are densest, so `RainCurtain`'s
+    profile across a streak gives way to its mean where the pixel holds all of it.
+  - Offline the pass has many rays a pixel and draws the particles as they are (`translucent/thin`: 1.181).
+  - The particle's shares of its drawn quad are in its object's record, where an object of the scene's has the
+    time of its last power edit (which nothing reads of a translucent particle).
+  - Tests: `translucent/thin`, `thin-live`, `thin-half-live`.
 
 ## 4. Dev loop (the 300 ms rule)
 
@@ -5687,6 +5919,58 @@ benchmark level. The order follows the dependencies; a step that meets a further
        (docs/VOXEL.md, "Measured: vertex colours"): the same 13.25 M triangles and the same image, 9,916 meshes placed
        instead of 10,459, 27 MB of colours, the trace within the A/A's noise. The level keeps one mesh per entry;
        vertex colours are there for palettes of many colours in one material (`.vox` models) and the browser.
+2h. **[ThreeRT] Animation: three.js's mixer, on models and on scene code's own objects** (the user's request,
+   2026-12-12: the animation system whole, at once, verified end to end; docs/RUNTIME.md "Animation").
+   - Before: a model was posed by `animation = { clip, time, nodes }` alone (one clip at a time; a change of clip was
+     a cut), a file's morph targets were skipped, scene code could not ask a file for its clips or their lengths, and
+     the DSL had none of three.js's 13 animation classes.
+   - DSL (packages/scene):
+     - animation.ts: three.js r187's animation module ported line for line (`AnimationMixer`, `AnimationAction`,
+       `AnimationClip`, the six keyframe tracks, the five interpolants, `PropertyBinding`, `PropertyMixer`,
+       `AnimationObjectGroup`, `AnimationUtils`, `Clock`, `Timer`, `EventDispatcher`), on this package's objects.
+       What it found missing in the package was added as three.js has it: `Vector3` / `Vector2.toArray(array,
+       offset)` (they took no arguments: a `.position` track's original state read as zeros),
+       `Quaternion.slerpFlat` / `multiplyQuaternionsFlat`, `Vector3.fromBufferAttribute` / `applyAxisAngle`,
+       `Object3D.animations`.
+     - skinning.ts: `Bone`, `Skeleton`, `SkinnedMesh` and morph targets (`BufferGeometry.morphAttributes`,
+       `Mesh.morphTargetInfluences` / `morphTargetDictionary` / `getVertexPosition`) for geometry a script builds:
+       the binding deforms such a mesh on the CPU as three.js's vertex shader would and sends it again in place.
+     - model.ts (`GLTFModel`, moved out of core.ts): `animations` (the file's clips), the file's nodes as objects
+       (`getObjectByName`: bones to read, turn and hang things on; mesh nodes with `morphTargetInfluences`), and the
+       mixer's side: an action on a file's own clip hands the engine its time and weight (a layer), a clip scene
+       code made is sampled in the script for that model.
+   - Engine (renderer/src/skin.rs, shaders/skin.wgsl): a pose's `layers` blended as three.js's `PropertyMixer`
+     blends (`Model::evaluate`; groups of layers for several mixers, the last over the others; a time in double
+     precision; `within` for an action stopped between updates), nodes posed with a scale and by `#index`, morph
+     targets (the file's targets, default weights and weight channels; the pose's `morphs`) applied in the skinning
+     pass before the skin (two tables beside the corners, the weights after a pose's matrices) and on the CPU the
+     same, and three questions scene code asks of a file (`modelInfo`, `modelClip`, `modelPose`; native and
+     renderer/web).
+   - What three.js showed on the way (each a rule the engine now has, found by tools/check-animation.ts): a mixer's
+     time a hair before a stepped key is before it (the pose took the time in single precision and stepped early);
+     an action stopped while another plays leaves what both animate as it was until the next update; a mixer made
+     anew in place of another writes over it (the first version kept the old mixer's layers under the new one's:
+     the showcase's cross-fading mannequin stood idle).
+   - Held to three.js r187, without a GPU (CI: the tests' own model, at the end of tools/web-engine.ts):
+     tools/check-animation.ts, two files (the tests' own with morph
+     targets and stepped keys, a 67-node character with 43 clips), scripts of mixer calls fixed and random, three
+     ways each, every node and weight after every call against `GLTFLoader` + `THREE.AnimationMixer`: 21,299 poses,
+     the engine's blend within 5e-7, the script's sampling bit for bit. packages/scene's tests: the ported module
+     value for value (153 tests), the skinned mesh and morph targets vertex by vertex, the model's side against a
+     stand-in engine.
+   - With a GPU: renderer unit tests (the blend, the targets, the pass against the CPU skin under both traversals,
+     in place); Layer A `animation/blend-layers` and `animation/morph-targets` (offline), `animation/mixer-live`,
+     `animation/morph-node-live`, `animation/bone-attachment-live`, `animation/skinned-mesh-live` (live, in place):
+     a pose stated as layers, the same pose by a mixer and the same strip built and skinned by scene code give one
+     ratio (2.613, 2.611, 2.610 of an expected 2.6). The compatibility set: five animation snippets (official
+     keyframe tracks, morph targets and skinned mesh; an LLM's door and cross-fade), 38 of 39 unchanged.
+     games/animation: three mannequins by mixers (a cross-fading cycle, a torch in a hand and a turned head, an
+     additive flinch).
+   - Not done: `SkeletonHelper` (the package has no lines); the model questions on the three.js comparison engine
+     (tools/three: its pose takes layers, groups, scales and morph weights, untested here; it answers none of the
+     three questions, so a mixer finds no clips on it); model files on this repository's browser page (it fetches
+     none yet, so `GLTFModel` is the native runtime's); script-sampled clips in the engine (an additive or cut clip
+     costs the script its sampling: a hero's, not a crowd's).
 3. **[ThreeRT] Dynamic emission.** Any geometry, procedural included, can start or stop emitting without a rebuild,
    with light-tree entries for non-triangle emitters.
    - Acceptance: toggling emitters in Bistro costs no rebuild; ΔE against our offline render unchanged where nothing

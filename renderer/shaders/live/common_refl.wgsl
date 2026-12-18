@@ -20,7 +20,7 @@ struct LiveParams {
     size: vec4<u32>,   // width, height, frame, reset history (1)
     misc: vec4<f32>,   // exposure scale, max history, vignette, the bloom pyramid is needed (1) / not (0)
     misc2: vec4<f32>,  // denoise strength, sample clamp (display units at the current exposure), motion blur's length over this frame's motion (0 = none), samples this frame
-    mode: vec4<u32>,   // view mode (0 lit, 1 base color, 2 world normal, 3 lit no denoise, 4 raw sample, 5 history), display whites a unit of a reconstruction provider's input is (reconstruction.wgsl `rc_radiance_unit`), the scene's lighting is changing (live/mod.rs `live_lighting`), -
+    mode: vec4<u32>,   // view mode (0 lit, 1 base color, 2 world normal, 3 lit no denoise, 4 raw sample, 5 history), display whites a unit of a reconstruction provider's input is (reconstruction.wgsl `rc_radiance_unit`), the scene's lighting is changing (live/mod.rs `live_lighting`), the trace leaves its raw signal (1: no demodulation, the whole specular path; `compose` writes it as it is)
     post: vec4<f32>,   // chromatic aberration, film grain, bloom threshold (exposed luminance; < 0: everything blooms), longest motion blur (output pixels)
     ae: vec4<f32>,     // auto exposure: low / high fraction of the histogram, its log2 luminance min / max
     ae2: vec4<f32>,    // compensation (2^bias; manual: the exposure), min / max average luminance, mode (1 = auto)
@@ -35,10 +35,16 @@ struct LiveParams {
     dof: vec4<f32>,    // depth of field: CoC radius of infinity (output px; 0 = off), focus distance (m), max radius (px), -
     jit: vec4<f32>,    // this frame's sub-pixel jitter (every traced sample's: x, y in 0 .. 1 of a traced pixel); the output grid's guides' (z, w in 0 .. 1 of an output pixel: `gcompose`)
     state: vec4<u32>,  // which half of the lasting buffers is this frame's (0 / 1; `this_half`), the output grid is composed from its own guides (1; `gcompose`, `gupscale`), the scene has media the camera's rays are marched through (1), the previous frame's output was composed so too (1: `Thin`'s records of it are there)
-    lt: vec4<u32>,     // the light tiles (`light_tiles`): this frame's grid offset x, y (traced pixels), -, tiles a row
+    lt: vec4<u32>,     // the light tiles (`light_tiles`): this frame's grid offset x, y (traced pixels); the fog's volume (`fog_blend`; 0: none; the low byte one more than its cells' records' slot in `direct_in`, bit 8: the frame before kept one); tiles a row
     lens: vec4<f32>,   // lens flare (post.rs `lens_flare_at`): intensity (0 = off), threshold, ghost dispersal, halo radius
     lens2: vec4<f32>,  // lens flare chroma shift, lens dirt intensity (0 = off), lens dirt UV scale, -
     lens3: vec4<f32>,  // lens dirt linear RGB tint, -
+    fog: vec4<f32>,    // the height fog as the kernel has it: density at its height (1/m), height falloff (1/m), its height (m), start distance (m)
+    fogv: vec4<f32>,   // its scattering: the albedo, the extinction's scale where it scatters, the volume's reach (m), the fog scatters past it (1: it names no range of its own)
+    fogt: vec4<f32>,   // the albedo's tint rgb, -
+    fogc: vec4<u32>,   // the fog's volume: cells across, down and along the view; the quarter of them lit this frame (4: all)
+    tone: vec4<u32>,   // the tone operator (0: the film rendering, read from the colour table; 1 .. 6: `tone_operator`), white balance or grading is on (1), grading is (1), -
+    grade: array<vec4<f32>, 10>, // for an operator the final pass computes (post.rs `ToneUniforms`): white balance into the grading space, rows 0 .. 2 (w: its luminance weights); saturation; contrast; the shadows' gain; the highlights'; the way back to linear sRGB, rows 0 .. 2
 };
 // (`Pixel`, a sample of the trace: records.wgsl, a part of this module. normal.w: `medium_tr`, `medium_share`.)
 
@@ -130,6 +136,12 @@ struct LiveParams {
 // as a lasting buffer's), then the best of the previous frame's records that land on the nine pixels around it now
 // (`gcompose` clears it, `gcarry` writes, `gupscale` reads).
 @group(0) @binding(31) var<storage, read_write> thin: array<atomic<u32>>;
+// The fog's volume (compose_upscale.wgsl "The fog's volume"), a vec4 a cell (`fog_cell`): the cells' light in two
+// halves, this frame's and the previous one's (rgb; w: the samples its history holds), and each column's light summed
+// from the camera to a cell's far side (rgb; w: the fog's transmittance there), with an entry a column after its last
+// slice for the fog past the volume's reach.
+@group(0) @binding(34) var<storage, read_write> fog_pp: array<vec4<f32>>;
+@group(0) @binding(35) var<storage, read_write> fog_acc: array<vec4<f32>>;
 // Procedural lens-dirt mask (post.rs `lens_dirt_mask`, 256x256 RGBA8) and its repeating linear sampler (`post`).
 @group(0) @binding(32) var dirt_tex: texture_2d<f32>;
 @group(0) @binding(33) var dirt_samp: sampler;
@@ -214,17 +226,8 @@ const NEAR_MIRROR: f32 = 0.2;
 
 // ------------------------------------------------------------------------------------------------ reflection resolve
 
-// The specular lobe's distribution and visibility terms, as pathtrace.wgsl has them (`d_ggx`,
-// `vis_smith_joint_approx`: GGX of Walter et al. 2007; the height-correlated Smith visibility of Heitz 2014 in Hammon's
-// square-root-free form, GDC 2017), for the reflection resolve's weights.
-fn d_ggx(a2: f32, noh: f32) -> f32 {
-    let d = (noh * a2 - noh) * noh + 1.0;
-    return a2 / (3.14159265 * d * d);
-}
-
-fn vis_smith(a2: f32, nov: f32, nol: f32) -> f32 {
-    return 0.5 / max(mix(2.0 * nol * nov, nol + nov, sqrt(a2)), 1e-7);
-}
+// Used by the common GGX functions in gpu/shaders/brdf.wgsl.
+const PI: f32 = 3.14159265;
 
 fn oct_dec(u: u32) -> vec3<f32> {
     return oct_dec_f(unpack2x16snorm(u));
@@ -250,7 +253,7 @@ fn oct_enc(n: vec3<f32>) -> vec2<f32> {
 // albedo / emission history): those passes are bandwidth-bound. `moves`: the surface is a moving object's and crossed
 // a traced sample this frame (`stemporal`), kept in the roughness's sign (-1 - roughness), so the next frame knows what
 // was in front of what it uncovers was moving (`judge`) and that a lock on it moved with it (`lock_carry`).
-struct GB { n: vec3<f32>, depth: f32, rough: f32, moves: bool };
+struct GB { n: vec3<f32>, moves: bool, depth: f32, rough: f32 };
 
 // The second word: view depth, roughness and `moves`.
 fn gb_dr(depth: f32, rough: f32, moves: bool) -> u32 {
@@ -264,7 +267,7 @@ fn gb_pack(n: vec3<f32>, depth: f32, rough: f32, moves: bool) -> vec2<u32> {
 fn gb_unpack(g: vec2<u32>) -> GB {
     let dr = unpack2x16float(g.y);
     let moves = dr.y < -0.5;
-    return GB(oct_dec(g.x), dr.x, select(dr.y, -1.0 - dr.y, moves), moves);
+    return GB(oct_dec(g.x), moves, dr.x, select(dr.y, -1.0 - dr.y, moves));
 }
 
 const RESOLVE_N: u32 = 8u;
@@ -412,12 +415,12 @@ fn refl(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // Re-aim at j's hit from this surface point (contact reflections).
                     let pjp = sample_pos(q.x, q.y);
                     let xj = L.cur.pos.xyz + ray_dir(L.cur, pjp.x, pjp.y) * tj;
-                    l = normalize(xj + l * st - x);
+                    l = reflection_direction(x, xj, l, st);
                 }
                 let nol = dot(n, l);
                 if (nol <= 0.0) { continue; }
                 let h = normalize(v + l);
-                let w = d_ggx(a2, max(dot(n, h), 0.0)) * vis_smith(a2, nov, nol) * nol / rj.w;
+                let w = reflection_weight(a2, nov, nol, dot(n, h), rj.w);
                 if (!(w > 0.0) || non_finite(rj.rgb)) { continue; }
                 sum += rj.rgb * w;
                 wsum += w;

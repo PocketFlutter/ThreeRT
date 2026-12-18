@@ -327,7 +327,7 @@ fn glass_at(h: Hit, d: vec3<f32>, t: f32) -> GlassAt {
     if (tr <= 0.0) { return g; }
     g.tint = m.base_color.rgb;
     if (has(F_TINT)) { g.tint *= obj_tint(object_of(a)); }
-    if (has(F_VCOLOR) && m.uv.w > 0.0) { g.tint *= vcolor(h.tri, h.u, h.v); }
+    if (has(F_VCOLOR) && m.uv.w == 1.0) { g.tint *= vcolor(h.tri, h.u, h.v); }
     if (has(F_TEX) && (m.tex0.x >= 0 || m.uv.z > 0.5)) {
         let uv = mesh_uv(a, m, h.u, h.v);
         let fp = max(t * 2.0 * P.cam_pos.w / lod_height(), 1e-7);
@@ -441,8 +441,10 @@ fn media_shadows() -> bool { return (!approx(A_MEDIA_SHADOWS) || media_voxels) &
 // Shadow ray to an emitter sample (any surface blocks). A_CUTOUT_EMITTERS: at a camera hit it asks an alpha-cutout's
 // triangles of their maps (cutout.rs: a lattice of cells a triangle, each solid or a hole, made once from the
 // texture's alpha), in the one query it is: no read of a triangle's corners, its material or its texture, and no
-// second query past a hole (trace_hw.wgsl). A cutout without maps is opaque to it, as every cutout is to the rays of
-// deeper vertices (`cutouts_opaque`). Offline rendering always tests the alpha.
+// second query past a hole (trace_hw.wgsl). A cutout the maps do not know (its alpha is a function's, or it was
+// edited since they were made) is asked its alpha where the ray meets it, as offline rendering asks every cutout:
+// until 2026-12-14 it was opaque to these rays, and a card cut out by a material function let none of an emitter's
+// light through in a live view. To the rays of deeper vertices every cutout is opaque (`cutouts_opaque`).
 // Until 2026-12-02 every cutout was opaque to these rays at camera hits too, the leaves of a tree blocking as whole
 // cards: a bias accepted on 2026-11-09 for the Bistro crowd's 60 fps (the alpha tests of these rays were ~0.9 ms of
 // its frame), measured then at ~1.7 % of the light under foliage at one pose. Beside the potted bushes and the hedge
@@ -479,6 +481,9 @@ struct Surface {
     card: bool,
     // Shading changes over time (animated emission, rain ripples): the live viewport keeps a short history here.
     anim: bool,
+    // What it shows may be other than what it showed in the frame before, with nothing moving: an edit has changed
+    // its material, or its function reads the clock and the clock has moved (live; `shown_change` says how much).
+    past: bool,
     // Glass (transmission share, index of refraction, thin-walled sheet) and clearcoat (amount, perceptual roughness).
     transmission: f32,
     ior: f32,
@@ -531,38 +536,6 @@ fn mesh_lod(density: vec2<f32>, footprint2: f32, over: f32) -> f32 { return 0.5 
 // Material functions: scene-supplied WGSL (like a UE Custom-HLSL material), docs/MATERIAL_FUNCTIONS.md.
 // Inputs in world space (metres, Y up); helpers convert to UE space (cm, Z up) for ported UE code.
 
-struct MatIn {
-    wp: vec3<f32>,   // world position, m
-    n: vec3<f32>,    // vertex normal (facing the viewer)
-    ng: vec3<f32>,   // geometric normal (facing the viewer)
-    t: vec3<f32>,    // tangent (+u)
-    b: vec3<f32>,    // bitangent (image up = -v)
-    uv: vec2<f32>,   // mesh UV0 (image convention: v down)
-    uvd: f32,        // log2(mesh UV units per metre): msample(..., exp2(i.uvd)) for mesh-UV lookups
-    view: vec3<f32>, // unit vector toward the viewer / ray origin
-    op: vec3<f32>,   // object pivot, m
-    ob: vec3<f32>,   // object world bounds size, m
-    time: f32,
-    wetness: f32,
-    rain: f32,
-    lod: f32,        // log2 of the ray footprint, m
-    depth: u32,      // path vertex (0 = camera hit)
-    power: f32,      // instance power (UE "Power"): scale the emission by it
-    near: bool,      // seen directly or in mirror-like reflections (puddles, glass): where fine detail shows
-    custom: vec4<f32>, // per-instance data (UE PerInstanceCustomData): the object's `customData`, or its particle's
-};
-
-struct MatOut {
-    base: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    specular: f32,
-    emissive: vec3<f32>,
-    normal: vec3<f32>, // world-space shading normal
-    opacity: f32,      // alpha-tested against the material's alphaTest
-    animated: bool,    // the shading here moves with time (live: short history, as for animated emission)
-};
-
 // Texture slot `slot` of the material function at `uv`, mip from the ray footprint and `uv_per_m` (uv units / m).
 fn msample(m: Material, i: MatIn, slot: u32, uv: vec2<f32>, uv_per_m: f32) -> vec4<f32> {
     let id = m.mt[slot];
@@ -576,12 +549,76 @@ fn msample_color(m: Material, i: MatIn, slot: u32, uv: vec2<f32>, uv_per_m: f32)
     return vec4<f32>(srgb_to_linear(c.rgb), c.a);
 }
 
-// Tangent-space normal (x along +u, y image-up, z out) -> world.
-fn tangent_normal(i: MatIn, tn: vec3<f32>) -> vec3<f32> {
-    let w = i.t * tn.x + i.b * tn.y + i.n * tn.z;
-    if (dot(w, w) < 1e-12) { return i.n; }
-    let nn = normalize(w);
-    return select(i.n, nn, dot(nn, i.ng) > 0.0);
+// Detail smaller than a pixel. A texture has its mips for it; what a function computes has these: the pixel's footprint
+// on the surface, and steps, pulses and fades taken over it, so that a detail the footprint holds many of shows as its
+// mean instead of as whichever of them the pixel's one ray met.
+
+// The footprint, m: an ellipse where the ray's cone meets the surface, `minor` across the view and `major` along it
+// (`axis`: the major axis' direction on the surface); `mean` is the two's geometric mean, the width of a round
+// footprint of the same area. With the texture lookups' sharpening (LOD_BIAS).
+struct Footprint { mean: f32, minor: f32, major: f32, axis: vec3<f32> };
+fn pixel_footprint(i: MatIn) -> Footprint {
+    // (`i.lod`: log2 of the cone's width over the root of the cosine, which is the mean.)
+    let mean = exp2(i.lod - LOD_BIAS);
+    let c = sqrt(max(abs(dot(i.ng, i.view)), 1e-3));
+    let a = i.view - i.ng * dot(i.ng, i.view);
+    let l = dot(a, a);
+    var axis = vec3<f32>(0.0);
+    if (l > 1e-8) { axis = a * inverseSqrt(l); }
+    return Footprint(mean, mean * c, mean / c, axis);
+}
+// The footprint's extent along a unit direction of the surface, m.
+fn footprint_along(f: Footprint, u: vec3<f32>) -> f32 {
+    let k = dot(u, f.axis);
+    return sqrt(max(f.major * f.major * k * k + f.minor * f.minor * (1.0 - k * k), 0.0));
+}
+// How far a value runs across the footprint, from its gradient on the surface (per metre).
+fn footprint_change(f: Footprint, g: vec3<f32>) -> f32 {
+    let k = dot(g, f.axis);
+    return sqrt(max(f.major * f.major * k * k + f.minor * f.minor * (dot(g, g) - k * k), 0.0));
+}
+// A footprint long along the view as a row of rounder ones along its major axis, each a part of it: what a texture's
+// anisotropic lookup does with its probes. What cannot be taken over a long footprint in one piece (a noise) is taken
+// over each part, at the part's place, and averaged: so what is still clear across the view stays clear.
+const FOOTPRINT_PROBES: i32 = 4;
+fn footprint_probes(f: Footprint) -> i32 {
+    return clamp(i32(ceil(f.major / max(f.minor, 1e-9))), 1, FOOTPRINT_PROBES);
+}
+// The footprint of one of `n` parts, and where the k-th is from the footprint's middle (m, on the surface).
+fn footprint_part(f: Footprint, n: i32) -> Footprint {
+    let major = max(f.major / f32(n), f.minor);
+    return Footprint(sqrt(major * f.minor), f.minor, major, f.axis);
+}
+fn footprint_part_at(f: Footprint, k: i32, n: i32) -> vec3<f32> {
+    return f.axis * (((f32(k) + 0.5) / f32(n) - 0.5) * f.major);
+}
+// How much of a detail `feature` wide (a wave's length, a noise's cell) a footprint `width` wide still shows: what a
+// box that wide leaves of the wave, down to none where it holds a whole one (multiply what the detail adds to its
+// mean by this).
+fn detail_kept(width: f32, feature: f32) -> f32 {
+    let x = 3.14159265 * width / max(feature, 1e-9);
+    if (x < 1e-3) { return 1.0; }
+    if (x >= 3.14159265) { return 0.0; }
+    return sin(x) / x;
+}
+// step(edge, x) over a footprint across which x runs by `w`: the part of it past the edge.
+fn fstep(edge: f32, x: f32, w: f32) -> f32 {
+    return clamp((x - edge) / max(w, 1e-6) + 0.5, 0.0, 1.0);
+}
+// smoothstep(e0, e1, x) over such a footprint.
+fn fsmoothstep(e0: f32, e1: f32, x: f32, w: f32) -> f32 {
+    return smoothstep(e0 - 0.5 * w, e1 + 0.5 * w, x);
+}
+// A train of pulses, one a period of x: 1 where fract(x) is within e0 .. e1 (0 <= e0 <= e1 <= 1). Over a footprint
+// `w` periods wide: the part of it the pulses cover (their duty where it holds many).
+fn pulse_area(x: f32, e0: f32, e1: f32) -> f32 {
+    let c = floor(x);
+    return c * (e1 - e0) + clamp(x - c - e0, 0.0, e1 - e0);
+}
+fn fpulse(x: f32, e0: f32, e1: f32, w: f32) -> f32 {
+    let h = 0.5 * max(w, 1e-4);
+    let r = x - floor(x);
+    return clamp((pulse_area(r + h, e0, e1) - pulse_area(r - h, e0, e1)) / (2.0 * h), 0.0, 1.0);
 }
 
 // Unreal space: (X, Y, Z) cm, Z up = ours (x, z, y) * 100.
@@ -589,17 +626,91 @@ fn ue_pos(p: vec3<f32>) -> vec3<f32> { return vec3<f32>(p.x, p.z, p.y) * 100.0; 
 fn ue_vec(v: vec3<f32>) -> vec3<f32> { return vec3<f32>(v.x, v.z, v.y); }
 fn from_ue_vec(v: vec3<f32>) -> vec3<f32> { return vec3<f32>(v.x, v.z, v.y); }
 
+// The object's own space, for material functions (three.js `modelWorldMatrix`, `positionLocal`, `normalLocal`). A scene
+// has the matrices where one of its functions calls these (scene.rs `object_space`, F_OBJECT): an object's world matrix
+// as it stands this frame, an instanced object's copy's its own.
+fn object_matrix(i: MatIn) -> mat4x4<f32> {
+    let k = i.object * OBJECT_STRIDE + 4u;
+    return transpose(mat4x4<f32>(object_at(k), object_at(k + 1u), object_at(k + 2u), vec4<f32>(0.0, 0.0, 0.0, 1.0)));
+}
+// A world direction in the object's space, as a normal is taken there (by the matrix's transpose), not normalized.
+fn object_local_vector(i: MatIn, v: vec3<f32>) -> vec3<f32> {
+    let m = object_matrix(i);
+    return vec3<f32>(dot(m[0].xyz, v), dot(m[1].xyz, v), dot(m[2].xyz, v));
+}
+// The point in the object's space (the inverse of its matrix; the point itself where the matrix has no inverse).
+fn object_local_point(i: MatIn, p: vec3<f32>) -> vec3<f32> {
+    let m = object_matrix(i);
+    let c0 = m[0].xyz;
+    let c1 = m[1].xyz;
+    let c2 = m[2].xyz;
+    let det = dot(c0, cross(c1, c2));
+    if (abs(det) < 1e-20) { return p; }
+    let q = p - m[3].xyz;
+    return vec3<f32>(dot(cross(c1, c2), q), dot(cross(c2, c0), q), dot(cross(c0, c1), q)) / det;
+}
+// Which of an instanced object's copies the object is, from 0 (three.js `instanceIndex`); 0 for any other object.
+fn object_copy_index(i: MatIn) -> u32 { return u32(object_at(i.object * OBJECT_STRIDE + 3u).w); }
+// The geometry's vertex colours at the hit, linear (three.js `vertexColor()`); white where the mesh carries none (a
+// mesh carries them where its material has `vertexColors`, which multiplies its colour by them, or `vertexColorData`).
+fn vertex_color(i: MatIn) -> vec3<f32> {
+    if (has(F_VCOLOR)) { return vcolor(i.tri, i.bary.x, i.bary.y); }
+    return vec3<f32>(1.0);
+}
+// Row `row` of the data the node of the particle hit was given for it (`World::set_particle_data`: the rows its
+// particle function reads with `pdata`, as they are now). Zero past the rows a particle has, and on what is not a
+// particle.
+fn particle_row(i: MatIn, row: u32) -> vec4<f32> {
+    if (!has(F_PART) || !has(F_INST) || i.inst == NO_INST) { return vec4<f32>(0.0); }
+    let r = instance_at(i.inst);
+    if ((bitcast<u32>(r.n1.w) & INST_PARTICLES) == 0u) { return vec4<f32>(0.0); }
+    // (Where its system's rows begin and how many a particle has: the record's n0.w; two triangles a particle.)
+    let at = bitcast<u32>(r.n0.w);
+    let rows = at & PARTICLE_ROWS;
+    if (row >= rows) { return vec4<f32>(0.0); }
+    return particle_data_at((at >> PARTICLE_ROWS_BITS) + ((i.tri - r.info.x) >> 1u) * rows + row);
+}
+// The inverse of the object's matrix (the identity where it has none), and the matrix that takes a normal of the
+// object's space to the world: the inverse's transpose (three.js `modelWorldMatrixInverse`, `modelNormalMatrix`).
+fn object_matrix_inverse(i: MatIn) -> mat4x4<f32> {
+    let m = object_matrix(i);
+    let c0 = m[0].xyz;
+    let c1 = m[1].xyz;
+    let c2 = m[2].xyz;
+    let det = dot(c0, cross(c1, c2));
+    if (abs(det) < 1e-20) { return mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0)); }
+    let r0 = cross(c1, c2) / det;
+    let r1 = cross(c2, c0) / det;
+    let r2 = cross(c0, c1) / det;
+    let t = m[3].xyz;
+    return mat4x4<f32>(vec4<f32>(r0.x, r1.x, r2.x, 0.0), vec4<f32>(r0.y, r1.y, r2.y, 0.0), vec4<f32>(r0.z, r1.z, r2.z, 0.0), vec4<f32>(-dot(r0, t), -dot(r1, t), -dot(r2, t), 1.0));
+}
+fn object_normal_matrix(i: MatIn) -> mat3x3<f32> {
+    let inv = object_matrix_inverse(i);
+    return transpose(mat3x3<f32>(inv[0].xyz, inv[1].xyz, inv[2].xyz));
+}
+// The hit in the object's space, and its normal there.
+fn object_local_position(i: MatIn) -> vec3<f32> { return object_local_point(i, i.wp); }
+fn object_local_normal(i: MatIn) -> vec3<f32> {
+    let n = object_local_vector(i, i.n);
+    let l = length(n);
+    if (l < 1e-20) { return i.n; }
+    return n / l;
+}
+
 // @material-functions-begin
 fn material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }
+fn material_function_clocked(f: i32) -> bool { return false; }
 fn translucent_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }
 fn alpha_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }
 fn emissive_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }
 // @material-functions-end
 
 fn object_of(a: TriAttr) -> u32 { return bitcast<u32>(a.x.y); }
-// vec4s per object (scene.rs OBJECT_STRIDE): (pivot, power), (bounds size, time of the last power edit), per-instance
-// data (`MatIn.custom`).
-override OBJECT_STRIDE: u32 = select(3u, 4u, (FEAT & F_TINT) != 0u);
+// vec4s per object (scene.rs OBJECT_STRIDE): (pivot, power), (bounds size, time of the last power edit; a translucent
+// particle's: its shares of its drawn quad, particles.wgsl `pixel_wide`), per-instance data (`MatIn.custom`); with
+// F_TINT a colour; with F_OBJECT the colour and the three rows of the object's world matrix.
+override OBJECT_STRIDE: u32 = select(select(3u, 4u, (FEAT & F_TINT) != 0u), 7u, (FEAT & F_OBJECT) != 0u);
 // An instanced object's instance colour (three.js `instanceColor`), white for every other object.
 fn obj_tint(oi: u32) -> vec3<f32> { return object_at(oi * OBJECT_STRIDE + 3u).rgb; }
 // Instance power (UE material "Power", scripts animate it): scales the emission of everything the node draws.
@@ -636,7 +747,7 @@ fn mat_in_at(ti: u32, inst: u32, part: u32, u: f32, v: f32, view: vec3<f32>, lod
     let oi = object_of(a);
     return MatIn(p, n, ng, t, cross(n, t) * tw.w, mesh_uv(a, m, u, v), mesh_lod(mesh_density(e1, e2, a, m), 1.0, 1.0), view, object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz,
                  P.time.x, P.time.y, P.time.z, lod, cur_depth, object_at(oi * OBJECT_STRIDE).w, cur_depth == 0u || mirror_path,
-                 object_at(oi * OBJECT_STRIDE + 2u));
+                 object_at(oi * OBJECT_STRIDE + 2u), oi, ti, vec2<f32>(u, v), inst);
 }
 
 // three.js `toneMapped: false` (MAT_NO_TONEMAP): what such a material shows is a display value, so where the camera
@@ -650,7 +761,7 @@ fn no_tonemap_scale(m: Material) -> f32 {
 }
 
 fn mat_base(m: Material) -> MatOut {
-    return MatOut(m.base_color.rgb, m.params.y, m.params.x, m.params.z, m.emissive.rgb, vec3<f32>(0.0, 1.0, 0.0), m.base_color.a, false);
+    return MatOut(m.base_color.rgb, m.params.y, m.params.x, m.params.z, false, m.emissive.rgb, vec3<f32>(0.0, 1.0, 0.0), m.base_color.a);
 }
 
 // A_CUTOUT_PATHS: rays past the camera ray and its own light samples, off mirror-like paths (whose image is still seen), take
@@ -726,6 +837,14 @@ fn emission(m: Material, uv: vec2<f32>, lod: f32) -> vec3<f32> {
 }
 
 // `width` = ray-cone footprint (m) at the hit, for texture LOD.
+// The state the frame before this one was drawn in (live), for a camera's hit to be shaded in again
+// (`shown_change`). While it is set, `surface` reads a material an edit has changed since then as the record it had
+// in that frame (the material's record says where that one is: uv2.z, one more than its entry; tables.rs
+// `Tables::edited_records`), and a function is given that frame's scene time (`scene_time`).
+var<private> state_before: bool = false;
+fn scene_time() -> f32 { return select(P.time.x, P.before.x, state_before); }
+fn material_then(m: Material) -> Material { return material_at(u32(m.uv2.z) - 1u); }
+
 fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     if (is_proc(h)) { return surface_proc(o, d, h, width); }
     let i = h.tri;
@@ -745,7 +864,9 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     var ng = normalize(cross(e1, e2)) * side;
     var n = normalize(a.n0.xyz * w + a.n1.xyz * h.u + a.n2.xyz * h.v);
     let mi = material_of(a, h.inst);
-    let m = material_at(mi);
+    var m = material_at(mi);
+    let edited = m.uv2.z > 0.5;
+    if (edited && state_before) { m = material_then(m); }
     let front = dot(ng, d) < 0.0;
     if (!front) { ng = -ng; }
     if (dot(n, ng) < 0.0) { n = -n; }
@@ -764,9 +885,10 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     s.front = front;
     s.card = (m.tex1.z & MAT_EMITTER_CARD) != 0;
     s.thin = false;
+    s.past = edited;
     var base = m.base_color.rgb;
     if (has(F_TINT)) { base *= obj_tint(object_of(a)); }
-    if (has(F_VCOLOR) && m.uv.w > 0.0) { base *= vcolor(i, h.u, h.v); }
+    if (has(F_VCOLOR) && m.uv.w == 1.0) { base *= vcolor(i, h.u, h.v); }
     var rough = m.params.y;
     var metal = m.params.x;
     var spec = m.params.z;
@@ -835,18 +957,20 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         }
         let nv = normalize(a.n0.xyz * w + a.n1.xyz * h.u + a.n2.xyz * h.v) * select(-1.0, 1.0, front || dot(a.n0.xyz, ng) > 0.0);
         let i = MatIn(p, select(-nv, nv, dot(nv, ng) >= 0.0), ng, t, b, mesh_uv(a, m, h.u, h.v), mesh_lod(density, 1.0, 1.0), -d,
-                      object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz, P.time.x, P.time.y, P.time.z,
+                      object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz, scene_time(), P.time.y, P.time.z,
                       log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)) + select(0.0, 2.5, fast_sec), cur_depth, object_at(oi * OBJECT_STRIDE).w, near,
-                      object_at(oi * OBJECT_STRIDE + 2u));
-        let r = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, s.emissive, n, m.base_color.a, false));
+                      object_at(oi * OBJECT_STRIDE + 2u), oi, h.tri, vec2<f32>(h.u, h.v), h.inst);
+        let r = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, false, s.emissive, n, m.base_color.a));
+        s.past = s.past || (P.before.x != P.time.x && material_function_clocked(m.tex1.w - 1));
         base = r.base;
         rough = r.roughness;
         metal = r.metallic;
         spec = r.specular;
         s.emissive = r.emissive;
         n = r.normal;
-        // Shading the function says moves with time (wave normals) is as animated as emission is: short history.
-        s.anim = s.anim || any(r.emissive > vec3<f32>(0.0)) || r.animated;
+        // Shading the function says moves with time (wave normals; what one that reads the clock emits, which its
+        // dispatch says for it): short history.
+        s.anim = s.anim || r.animated;
         if (nvar_a2 > 0.0) {
             nvar_a2 *= clamp(length(n - ng) / max(pn_dev, 1e-4), 0.0, 1.0);
         }
@@ -891,7 +1015,9 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     let r = instance_at(h.inst);
     let hd = r.info.x;
     let mi = pword(pword(hd + 7u) + min((h.tri >> 23u) & 0xffu, pword(hd + 3u) - 1u));
-    let m = material_at(mi);
+    var m = material_at(mi);
+    let edited = m.uv2.z > 0.5;
+    if (edited && state_before) { m = material_then(m); }
     let oi = r.info.y;
     var ng = proc_normal(h);
     let front = dot(ng, d) < 0.0;
@@ -903,6 +1029,7 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     s.front = front;
     s.card = false;
     s.thin = false;
+    s.past = edited;
     var base = m.base_color.rgb;
     if (has(F_TINT)) { base *= obj_tint(oi); }
     var rough = m.params.y;
@@ -915,16 +1042,17 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         let a = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
         let t = normalize(cross(a, n));
         let i = MatIn(p, n, ng, t, cross(n, t), proc_attr(h), 0.0, -d, object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz,
-                      P.time.x, P.time.y, P.time.z, log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)), cur_depth,
-                      object_at(oi * OBJECT_STRIDE).w, near, object_at(oi * OBJECT_STRIDE + 2u));
-        let f = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, s.emissive, n, m.base_color.a, false));
+                      scene_time(), P.time.y, P.time.z, log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)), cur_depth,
+                      object_at(oi * OBJECT_STRIDE).w, near, object_at(oi * OBJECT_STRIDE + 2u), oi, 0u, vec2<f32>(0.0), NO_INST);
+        let f = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, false, s.emissive, n, m.base_color.a));
+        s.past = s.past || (P.before.x != P.time.x && material_function_clocked(m.tex1.w - 1));
         base = f.base;
         rough = f.roughness;
         metal = f.metallic;
         spec = f.specular;
         s.emissive = f.emissive;
         n = f.normal;
-        s.anim = s.anim || any(f.emissive > vec3<f32>(0.0)) || f.animated;
+        s.anim = s.anim || f.animated;
     }
     if (cur_depth == 0u) { s.emissive *= no_tonemap_scale(m); }
     if (LIVE && approx(A_PATH_REG) && cur_depth >= 1u && !mirror_path && !(metal >= 0.99 && rough < DELTA_ROUGHNESS)) {
@@ -942,5 +1070,31 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         s.coat_rough = clamp(m.layer.w, 0.02, 1.0);
     }
     return s;
+}
+
+// How much of what the camera sees of the surface `now`, directly, is other than what it saw of it in the frame
+// before, 0 .. 1 (`Surface.past`: an edit has changed its material, or its function reads the clock): the hit shaded
+// again in that frame's state (`state_before`), and the two compared. What the surface shows is its colour under the
+// light on it and its emission: compared as under one display white of light, by the difference over the greater
+// (a colour a hundredth lighter is a hundredth; a sign's bar that has moved off the place is all of it). How it
+// answers the light: its normal by its turn (all of it from a quarter of a right angle), its roughness and its
+// metalness by their difference.
+// Nothing here moved, so no motion vector says any of it. The sample says it to the views (pathtrace.wgsl: with
+// `accum`'s albedo.w), which hold their history of the place to this frame's samples by this share (live.wgsl
+// `upscale`). An edit that leaves the place as it was (a parameter that moves a pattern elsewhere on the surface, a
+// colour set a thousandth lighter) costs its history nothing.
+fn shown_change(now: Surface, o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> f32 {
+    state_before = true;
+    let was = surface(o, d, h, width);
+    state_before = false;
+    let white = 1.0 / max(P.misc.y, 1e-9);
+    let a = now.base * white + now.emissive;
+    let b = was.base * white + was.emissive;
+    let dc = abs(a - b);
+    let top = max(a, b);
+    let shown = max(dc.r, max(dc.g, dc.b)) / max(max(top.r, max(top.g, top.b)), 0.02 * white);
+    let turn = (1.0 - dot(now.n, was.n)) / (1.0 - cos(0.125 * PI));
+    let lobe = max(abs(now.roughness - was.roughness), abs(now.metallic - was.metallic));
+    return clamp(max(shown, max(turn, lobe)), 0.0, 1.0);
 }
 

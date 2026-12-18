@@ -1,18 +1,29 @@
 //! The process-wide wgpu instance/adapter/device/queue, and the error sink that turns wgpu's
 //! errors into WebGPU error scopes and `uncapturederror` events.
+use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, OnceLock};
 
 use crate::fmt;
 
-/// The shared GPU: one Metal device for the whole process (JS pages and the host's own
+/// The shared GPU: one wgpu device for the whole process (JS pages and the host's own
 /// renderers use the same `Device`/`Queue`).
 pub struct Gpu {
-    pub instance: wgpu::Instance,
-    pub adapter: wgpu::Adapter,
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
+    #[cfg(feature = "ray-query")]
+    pub context: threert_reconstruction::Context,
+    #[cfg(not(feature = "ray-query"))]
+    pub context: threert_gpu::GpuContext,
     /// WebGPU names of the features pages see (subset of the device's features)
     pub js_features: Vec<&'static str>,
+}
+
+impl std::ops::Deref for Gpu {
+    type Target = threert_gpu::GpuContext;
+    fn deref(&self) -> &Self::Target { &self.context }
+}
+
+impl AsRef<Gpu> for Gpu {
+    #[inline]
+    fn as_ref(&self) -> &Gpu { self }
 }
 
 /// Options for [`crate::init`].
@@ -39,28 +50,53 @@ impl Default for GpuOptions {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+pub type Handle = &'static Gpu;
+#[cfg(target_os = "android")]
+pub type Handle = std::sync::Arc<Gpu>;
+#[cfg(not(target_os = "android"))]
 static GPU: OnceLock<Gpu> = OnceLock::new();
+#[cfg(target_os = "android")]
+static GPU: Mutex<Option<Handle>> = Mutex::new(None);
 static INIT: Mutex<()> = Mutex::new(());
+static INVALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn init(opts: &GpuOptions) -> Result<&'static Gpu, String> {
+// Some shared dependencies build wgpu's full set of backends. Android
+// surfaces, the native raster path and PocketJS all use one Vulkan device.
+#[cfg(target_os = "android")]
+const BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN;
+#[cfg(not(target_os = "android"))]
+const BACKENDS: wgpu::Backends = wgpu::Backends::PRIMARY;
+
+pub fn init(opts: &GpuOptions) -> Result<Handle, String> {
     let _guard = INIT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(g) = GPU.get() {
+    if let Some(g) = get() {
+        #[cfg(target_os = "android")]
+        if is_lost() {
+            return Err("Vulkan device lost. Reopen the scene.".into());
+        }
         return Ok(g);
     }
     let debug = opts.debug || std::env::var_os("THREERT_WGPU_DEBUG").is_some() || std::env::var_os("POCKET_WGPU_DEBUG").is_some();
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
+    let backends = BACKENDS;
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let backends = wgpu::Backends::from_env().map_or(backends, |requested| requested & backends);
+    let desc = wgpu::InstanceDescriptor {
+        backends,
         flags: if debug { wgpu::InstanceFlags::debugging() } else { wgpu::InstanceFlags::empty() },
-        ..Default::default()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: opts.power_preference,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-    }))
-    .map_err(|e| format!("no GPU adapter: {e}"))?;
+        ..threert_gpu::instance_descriptor()
+    };
+    let prefer_rays = cfg!(feature = "ray-query") && opts.extra_features.contains(threert_gpu::RAY_QUERY)
+        && threert_gpu::rays_allowed();
+    let (instance, adapter) = pollster::block_on(threert_gpu::select_adapter(desc, opts.power_preference, prefer_rays))
+        .map_err(|e| format!("no GPU adapter: {e}"))?;
     let have = adapter.features();
     let mut want = opts.extra_features & have;
+    if !prefer_rays { want.remove(threert_gpu::RAY_QUERY); }
+    let cache_dir = std::env::var_os("THREERT_PIPELINE_CACHE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if cache_dir.is_some() {
+        want |= threert_gpu::pipeline_cache::PipelineCache::feature(&adapter, &adapter.get_info()).unwrap_or_default();
+    }
     let mut js_features = vec!["core-features-and-limits"];
     for (name, f) in fmt::FEATURES {
         if have.contains(*f) {
@@ -68,29 +104,57 @@ pub fn init(opts: &GpuOptions) -> Result<&'static Gpu, String> {
             js_features.push(name);
         }
     }
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("threert-webgpu"),
-        required_features: want,
-        required_limits: adapter.limits(),
-        memory_hints: opts.memory_hints.clone(),
-        trace: wgpu::Trace::Off,
-    }))
-    .map_err(|e| format!("request_device: {e}"))?;
-    device.on_uncaptured_error(Box::new(|e| sink_wgpu(e)));
+    let descriptor = threert_gpu::device_descriptor("threert-webgpu", want, adapter.limits(), opts.memory_hints.clone());
+    #[cfg(feature = "ray-query")]
+    let request = threert_reconstruction::Context::request(instance, adapter, descriptor, crate::ray::FEATURES, cache_dir.as_deref());
+    #[cfg(not(feature = "ray-query"))]
+    let request = threert_gpu::GpuContext::request(instance, adapter, descriptor, wgpu::Features::empty(), cache_dir.as_deref());
+    let context = pollster::block_on(request).map_err(|e| format!("request_device: {e}"))?;
+    let device = &context.device;
+    device.on_uncaptured_error(std::sync::Arc::new(sink_wgpu));
     device.set_device_lost_callback(|reason, msg| {
         if !matches!(reason, wgpu::DeviceLostReason::Destroyed) {
+            INVALID.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(log) = ERROR_LOG.get() {
+                log(ErrKind::Internal, &format!("device lost ({reason:?}): {msg}"));
+            }
             eprintln!("[webgpu] device lost: {msg}");
             *LOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
         }
     });
-    let _ = GPU.set(Gpu { instance, adapter, device, queue, js_features });
-    Ok(GPU.get().unwrap())
+    let created = Gpu { context, js_features };
+    #[cfg(not(target_os = "android"))]
+    let _ = GPU.set(created);
+    #[cfg(target_os = "android")]
+    { *GPU.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(created)); }
+    Ok(get().unwrap())
 }
 
-pub fn get() -> Option<&'static Gpu> {
+#[cfg(not(target_os = "android"))]
+pub fn get() -> Option<Handle> {
     GPU.get()
 }
 
+#[cfg(target_os = "android")]
+pub fn get() -> Option<Handle> {
+    GPU.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn is_lost() -> bool {
+    INVALID.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Called only at the boundary between Android pages, once the previous
+/// scene and its surface, UI, command buffers and cache have been released.
+#[cfg(target_os = "android")]
+pub fn retire_lost_device() {
+    let _guard = INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_lost() { return; }
+    let old = GPU.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(old);
+    LOST.lock().unwrap_or_else(|e| e.into_inner()).take();
+    INVALID.store(false, std::sync::atomic::Ordering::Release);
+}
 /// Set when the device is lost (reported to pages through `GPUDevice.lost`).
 pub static LOST: Mutex<Option<String>> = Mutex::new(None);
 
@@ -101,6 +165,14 @@ pub enum ErrKind {
     Validation = 0,
     OutOfMemory = 1,
     Internal = 2,
+}
+
+/// Native hosts without a stderr stream can route errors to their own diagnostic sink.
+/// The page still receives its normal uncaptured-error events. The callback must not
+/// re-enter the GPU. Only the first ten distinct errors in each page are logged here.
+static ERROR_LOG: OnceLock<fn(ErrKind, &str)> = OnceLock::new();
+pub fn set_error_log(log: fn(ErrKind, &str)) {
+    let _ = ERROR_LOG.set(log);
 }
 
 impl ErrKind {
@@ -122,9 +194,10 @@ struct Sink {
     /// >0 while the binding performs internal operations whose errors must not reach the page
     suppress: u32,
     logged: u32,
+    seen: Vec<(ErrKind, String)>,
 }
 
-static SINK: Mutex<Sink> = Mutex::new(Sink { scopes: Vec::new(), uncaptured: Vec::new(), suppress: 0, logged: 0 });
+static SINK: Mutex<Sink> = Mutex::new(Sink { scopes: Vec::new(), uncaptured: Vec::new(), suppress: 0, logged: 0, seen: Vec::new() });
 
 fn sink() -> std::sync::MutexGuard<'static, Sink> {
     SINK.lock().unwrap_or_else(|e| e.into_inner())
@@ -139,9 +212,28 @@ pub(crate) fn sink_wgpu(e: wgpu::Error) {
     report(kind, msg);
 }
 
+thread_local! {
+    static LOCAL_SUPPRESS: Cell<u32> = const { Cell::new(0) };
+    static LOCAL_CAPTURE: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Report an error the WebGPU way: into the innermost matching error scope, else as an
 /// uncaptured error (logged, and dispatched to the page's `onuncapturederror`).
 pub fn report(kind: ErrKind, msg: String) {
+    if LOCAL_SUPPRESS.get() > 0 {
+        return;
+    }
+    let captured = LOCAL_CAPTURE.with(|stack| {
+        if let Some(slot) = stack.borrow_mut().last_mut() {
+            slot.get_or_insert_with(|| msg.clone());
+            true
+        } else {
+            false
+        }
+    });
+    if captured {
+        return;
+    }
     let mut s = sink();
     if s.suppress > 0 {
         return;
@@ -152,7 +244,12 @@ pub fn report(kind: ErrKind, msg: String) {
         }
         return;
     }
-    if s.logged < 64 {
+    if let Some(log) = ERROR_LOG.get() {
+        if s.seen.len() < 10 && !s.seen.iter().any(|(k, m)| *k == kind && *m == msg) {
+            s.seen.push((kind, msg.clone()));
+            log(kind, &msg);
+        }
+    } else if s.logged < 64 {
         s.logged += 1;
         eprintln!("[webgpu] uncaptured {kind:?} error: {msg}");
     }
@@ -184,24 +281,29 @@ pub fn has_uncaptured() -> bool {
 
 /// Run `f` with errors swallowed (internal bookkeeping calls that may legitimately fail).
 pub fn quietly<R>(f: impl FnOnce() -> R) -> R {
-    sink().suppress += 1;
-    let r = f();
-    sink().suppress -= 1;
-    r
+    struct Guard(u32);
+    impl Drop for Guard {
+        fn drop(&mut self) { LOCAL_SUPPRESS.set(self.0); }
+    }
+    let prev = LOCAL_SUPPRESS.get();
+    LOCAL_SUPPRESS.set(prev + 1);
+    let _guard = Guard(prev);
+    f()
 }
 
-/// Run `f` inside a private validation scope; returns its result and the first error.
+/// Run `f` inside a thread-local private validation scope; returns its result and the first error.
 pub fn capture<R>(f: impl FnOnce() -> R) -> (R, Option<String>) {
-    push_scope(ErrKind::Validation);
-    push_scope(ErrKind::Internal);
-    push_scope(ErrKind::OutOfMemory);
-    let r = f();
-    let mut first = None;
-    for _ in 0..3 {
-        if let Ok(Some((_, m))) = pop_scope() {
-            first.get_or_insert(m);
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LOCAL_CAPTURE.with(|stack| { let _ = stack.borrow_mut().pop(); });
         }
     }
+    LOCAL_CAPTURE.with(|stack| stack.borrow_mut().push(None));
+    let guard = Guard;
+    let r = f();
+    std::mem::forget(guard);
+    let first = LOCAL_CAPTURE.with(|stack| stack.borrow_mut().pop().flatten());
     (r, first)
 }
 
@@ -211,11 +313,21 @@ pub fn reset_errors() {
     s.scopes.clear();
     s.uncaptured.clear();
     s.logged = 0;
+    s.seen.clear();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_backends_exclude_gl() {
+        assert!(!BACKENDS.contains(wgpu::Backends::GL));
+        #[cfg(target_os = "android")]
+        assert_eq!(BACKENDS, wgpu::Backends::VULKAN);
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(BACKENDS, wgpu::Backends::PRIMARY);
+    }
+
     #[test]
     fn scopes_capture_by_filter() {
         reset_errors();

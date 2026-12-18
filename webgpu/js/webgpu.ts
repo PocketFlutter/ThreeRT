@@ -7,6 +7,7 @@
 //   (opcodes below mirror webgpu/src/cmd.rs); `finish()` is the only native call of an
 //   encoder. Render bundles are streams spliced into the pass by `executeBundles`.
 // * Creation dictionaries are passed as JSON with GPU objects replaced by their ids.
+import { RayUpdates } from "./ray-updates.ts";
 import { Event, EventTarget } from "../../runtime/js/core/events.ts";
 import { surfaces, type CanvasHost } from "../../runtime/js/shared/surfaces.ts";
 
@@ -26,6 +27,7 @@ const OP = {
   BEGIN_RENDER_PASS: 1, BEGIN_COMPUTE_PASS: 2, END_PASS: 3, COPY_B2B: 4, COPY_B2T: 5, COPY_T2B: 6, COPY_T2T: 7, CLEAR_BUFFER: 8, RESOLVE_QUERY_SET: 9,
   SET_PIPELINE: 16, SET_BIND_GROUP: 17, SET_VERTEX_BUFFER: 18, SET_INDEX_BUFFER: 19, DRAW: 20, DRAW_INDEXED: 21, DRAW_INDIRECT: 22, DRAW_INDEXED_INDIRECT: 23,
   SET_VIEWPORT: 24, SET_SCISSOR: 25, SET_BLEND_CONSTANT: 26, SET_STENCIL_REF: 27, BEGIN_OCCLUSION: 28, END_OCCLUSION: 29, DISPATCH: 30, DISPATCH_INDIRECT: 31,
+  RASTER: 32,
 } as const;
 const NONE = 0xffffffff;
 
@@ -91,7 +93,25 @@ function validationError(msg: string) { N.reportError(0, msg); }
 const released: number[] = [];
 const registry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry<number>((id) => { released.push(id); }) : null;
 function flushReleased() {
-  if (released.length) { N.release(released, released.length); released.length = 0; }
+  if (!released.length) return;
+  if (recordings.size) {
+    // A nested submit can run between another encoder's begin and submit.
+    // Its live words include all referenced IDs, even in native draw lists.
+    // A matching literal only defers that release until the stream retires.
+    // The usual single-encoder path never scans or allocates this set.
+    const ready = new Set(released);
+    for (const s of recordings) {
+      for (let i = 0; i < s.n && ready.size; i++) ready.delete(s.u[i]);
+    }
+    if (!ready.size) return;
+    N.release(Array.from(ready), ready.size);
+    let keep = 0;
+    for (const id of released) if (!ready.has(id)) released[keep++] = id;
+    released.length = keep;
+    return;
+  }
+  N.release(released, released.length);
+  released.length = 0;
 }
 
 /** Base of native-backed objects; JSON descriptors replace them with their id. */
@@ -106,12 +126,70 @@ export class GPUObjectBase {
 const lower = (_k: string, v: any) => (v instanceof GPUObjectBase ? v._id : v);
 const toJSON = (d: any) => JSON.stringify(d ?? {}, lower);
 
+/** Native extension. Each geometry borrows the page actual draw buffers. */
+class GPURayScene extends GPUObjectBase {
+  private updates = new RayUpdates();
+  get hasOidn(): boolean { return !!N.denoiseHdr; }
+  get library(): string { return N.rayLibrary; }
+  readonly profileHybrid = N.profileHybrid;
+  prepareReconstruction(mode: string, iw: number, ih: number, w: number, h: number) {
+    return JSON.parse(N.prepareReconstruction(this._id, mode, iw, ih, w, h));
+  }
+  reconstruct(color: GPUTexture, output: GPUTexture, depth: GPUTexture, normals: GPUTexture,
+      velocity: GPUTexture | undefined, movement: GPUBuffer | undefined, specular: GPUTexture | undefined, camera: Float32Array) {
+    return JSON.parse(N.reconstruct(this._id, color._id, output._id, depth._id, normals._id,
+      velocity?._id ?? 0, movement?._id ?? 0, specular?._id ?? 0, camera));
+  }
+  denoiseHdr(color: GPUTexture, exposure: number) { return !!N.denoiseHdr?.(color._id, exposure); }
+  get version() { return this.updates.version; }
+  get changes() { return this.updates.changes; }
+  get blasRefits() { return this.updates.refits; }
+  get blasCount() { return N.rayRefit ? this.updates.live : undefined; }
+  get tlasRefit() { return this.updates.topRefit; }
+
+  constructor() {
+    super(N.createRayScene(), "ThreeRT scene", false);
+    registry?.register(this, this._id, this);
+  }
+
+  begin() {
+    N.profileScene?.(true);
+    this.updates.begin();
+  }
+
+  get supportsSections(): boolean { return !!N.raySections; }
+  retain(slot: number) { this.updates.retain(slot); }
+
+  add(key: number, position: GPUBuffer, vertices: number, positionVersion: number,
+      index: GPUBuffer | null, indices: number, indexSize: number, indexVersion: number,
+      mask: number, world: ArrayLike<number>, sections?: Uint32Array, deforming = false) {
+    return this.updates.add(key, position._id, vertices, positionVersion,
+      index?._id ?? 0, indices, indexSize, indexVersion, mask, world, sections, deforming && !!N.rayRefit);
+  }
+
+  build(): number {
+    const result = this.updates.build((words, used, sections) =>
+      N.buildRayScene(this._id, words, used, sections, sections?.length ?? 0, N.rayRefit));
+    N.profileScene?.(false);
+    return result;
+  }
+
+  destroy() {
+    if (!this._id) return;
+    registry?.unregister(this);
+    N.release([this._id], 1);
+    this._id = 0;
+  }
+}
+
 // -------------------------------------------------------------------------------------- async completion
 
-const waiting = new Map<number, (status: number) => void>();
+type PipelineResult = [number, string | null, ("internal" | "validation")?];
+type Completion = number | PipelineResult;
+const waiting = new Map<number, (status: Completion) => void>();
 let polling = false;
 
-function wait(token: number, cb: (status: number) => void) {
+function wait(token: number, cb: (status: Completion) => void) {
   waiting.set(token, cb);
   if (!polling) { polling = true; g.setTimeout(pollTick, 0); }
 }
@@ -133,6 +211,7 @@ function pollTick() {
 
 class Stream {
   u: Uint32Array; f: Float32Array; i: Int32Array; n = 0;
+  commandId = 0;
   constructor(cap = 2048) { this.u = new Uint32Array(cap); this.f = new Float32Array(this.u.buffer); this.i = new Int32Array(this.u.buffer); }
   grow(k: number) {
     const u = new Uint32Array(Math.max(this.u.length * 2, this.n + k + 64));
@@ -144,7 +223,30 @@ class Stream {
 }
 const streamPool: Stream[] = [];
 const takeStream = () => streamPool.pop() ?? new Stream();
-function giveStream(s: Stream) { s.n = 0; if (streamPool.length < 8 && s.u.length <= 1 << 20) streamPool.push(s); }
+function giveStream(s: Stream) { s.n = s.commandId = 0; if (streamPool.length < 8 && s.u.length <= 1 << 20) streamPool.push(s); }
+
+// The lifetime token follows an encoder into its one command buffer. The
+// stream holds only numeric words, so it cannot keep its owner alive. An
+// abandoned finish() must release its native copy on the next submit too.
+const recordings = new Set<Stream>();
+const abandoned = typeof FinalizationRegistry === "function" ? new FinalizationRegistry<Stream>((s) => {
+  recordings.delete(s);
+  if (s.commandId) released.push(s.commandId);
+}) : null;
+function trackStream(s: Stream) {
+  if (!abandoned) return;
+  const token = {};
+  abandoned.register(token, s, token);
+  recordings.add(s);
+  return token;
+}
+function retireStream(s: Stream, token?: object) {
+  if (token) {
+    abandoned!.unregister(token);
+    recordings.delete(s);
+  }
+  giveStream(s);
+}
 
 const vu32 = (v: any) => (v === undefined ? NONE : v >>> 0);
 
@@ -214,6 +316,9 @@ class RenderCommands {
 
 export class GPURenderPassEncoder extends RenderCommands {
   /** @internal */ _enc: GPUCommandEncoder;
+  /** @internal */ declare _raster?: (words: Uint32Array, length: number) => void;
+  /** @internal */ declare _rasterEnd?: number;
+  /** @internal */ declare _rasterHeader?: number;
   /** @internal */ constructor(enc: GPUCommandEncoder) { super(); this._enc = enc; this._s = enc._s; }
   setViewport(x: number, y: number, w: number, h: number, minDepth: number, maxDepth: number) {
     const s = this._s; if (s.n + 7 > s.u.length) s.grow(7);
@@ -240,6 +345,41 @@ export class GPURenderPassEncoder extends RenderCommands {
     const s = this._s; if (s.n + 1 > s.u.length) s.grow(1); s.u[s.n++] = OP.END_PASS;
     this._enc._state = "open";
   }
+}
+
+// One bounded batch can span adjacent native calls. Each chunk keeps its own
+// length so an incomplete packet can never consume the next call's payload.
+// No native state survives any intervening WebGPU command, including viewport
+// and stencil changes. Copy immediately since callers reuse the packet array.
+const RASTER_LIMIT = 1 << 20;
+function raster(this: GPURenderPassEncoder, words: Uint32Array, length: number) {
+  if (this._ended || this._enc._state !== "locked") throw domError("Native raster pass already ended", "InvalidStateError");
+  if (!(words instanceof Uint32Array)) throw new TypeError("Native raster expects Uint32Array words");
+  if (!Number.isInteger(length) || length < 0 || length > words.length || length >= RASTER_LIMIT)
+    throw new RangeError("Invalid native raster word count");
+  if (length === 0) return;
+  const s = this._s;
+  if (s.n + length + 3 > s.u.length) s.grow(length + 3);
+  const u = s.u;
+  let n = s.n, header = this._rasterHeader;
+  if (header === undefined || n !== this._rasterEnd || u[header] + length + 1 > RASTER_LIMIT) {
+    u[n++] = OP.RASTER;
+    header = n++;
+    u[header] = 0;
+    this._rasterHeader = header;
+  }
+  u[n++] = length;
+  // TSL can retain one exact-length view per packet layout. JSC copies it
+  // in bulk without running a JS loop or allocating another view per draw.
+  if (length === words.length) {
+    u.set(words, n);
+  } else if (length <= 32) {
+    for (let i = 0; i < length; i++) u[n + i] = words[i];
+  } else {
+    u.set(words.subarray(0, length), n);
+  }
+  u[header] += length + 1;
+  this._rasterEnd = s.n = n + length;
 }
 
 export class GPUComputePassEncoder {
@@ -288,14 +428,23 @@ export class GPURenderBundleEncoder extends RenderCommands {
 
 // -------------------------------------------------------------------------------------- command encoder
 
-export class GPUCommandBuffer extends GPUObjectBase {}
+export class GPUCommandBuffer extends GPUObjectBase {
+  /** @internal */ _s?: Stream;
+  /** @internal */ _token?: object;
+  /** @internal */ _retire() {
+    if (!this._s) return;
+    retireStream(this._s, this._token);
+    this._s = this._token = undefined;
+  }
+}
 
 export class GPUCommandEncoder {
   /** @internal */ _s: Stream;
+  /** @internal */ _token?: object;
   /** @internal */ _state: "open" | "locked" | "ended" = "open";
   /** @internal */ _refs: any[] = [];
   label: string;
-  /** @internal */ constructor(desc: any) { this._s = takeStream(); this.label = desc?.label ?? ""; }
+  /** @internal */ constructor(desc: any) { this._s = takeStream(); this._token = trackStream(this._s); this.label = desc?.label ?? ""; }
 
   /** @internal */ _begin(what: string) {
     if (this._state !== "open") { validationError(`GPUCommandEncoder.${what}: the encoder is ${this._state === "locked" ? "locked by an open pass" : "finished"}`); return false; }
@@ -393,10 +542,18 @@ export class GPUCommandEncoder {
     let id = 0;
     if (this._state !== "open") validationError(`GPUCommandEncoder.finish: the encoder is ${this._state === "locked" ? "locked by an open pass" : "already finished"}`);
     else id = N.finish(this._s.u, this._s.n);
-    if (this._state !== "ended") giveStream(this._s);
+    const cb = new GPUCommandBuffer(id, desc?.label, false);
+    if (id) {
+      this._s.commandId = id;
+      cb._s = this._s;
+      cb._token = this._token;
+    } else if (this._state !== "ended") {
+      retireStream(this._s, this._token);
+    }
+    this._token = undefined;
     this._state = "ended";
     this._refs = [];
-    return new GPUCommandBuffer(id, desc?.label, false);
+    return cb;
   }
 }
 
@@ -550,9 +707,14 @@ function imageSource(src: any): [number, any, number, number] | null {
 export class GPUQueue {
   label = "";
   submit(cbs: Iterable<GPUCommandBuffer>) {
+    const commands = Array.from(cbs);
     const ids: number[] = [];
-    for (const cb of cbs) ids.push(cb._id);
+    for (const cb of commands) {
+      if (!(cb instanceof GPUCommandBuffer)) throw new TypeError("Expected a GPUCommandBuffer");
+      ids.push(cb._id);
+    }
     N.submit(ids, ids.length);
+    for (const cb of commands) cb._retire();
     flushReleased();
     drainErrors();
   }
@@ -591,6 +753,8 @@ class GPUAdapterInfo {
 }
 
 export class GPUDevice extends EventTarget {
+  /** Present only when the host enabled hardware ray queries. */
+  declare readonly createRayScene?: () => GPURayScene;
   readonly features: GPUSupportedFeatures;
   readonly limits: GPUSupportedLimits;
   readonly adapterInfo: GPUAdapterInfo;
@@ -602,6 +766,7 @@ export class GPUDevice extends EventTarget {
   /** @internal */ constructor(features: GPUSupportedFeatures, limits: GPUSupportedLimits, info: GPUAdapterInfo) {
     super();
     this.features = features; this.limits = limits; this.adapterInfo = info;
+    if (N.createRayScene) this.createRayScene = () => new GPURayScene();
     this.lost = new Promise((r) => (this._lost = r));
     devices.add(this);
   }
@@ -623,6 +788,9 @@ export class GPUDevice extends EventTarget {
     return new GPUBuffer(id, d);
   }
   createTexture(desc: any) {
+    if (desc?.dimension === "3d" && (desc.usage & GPUTextureUsage.RENDER_ATTACHMENT)) {
+      desc = { ...desc, usage: desc.usage & ~GPUTextureUsage.RENDER_ATTACHMENT };
+    }
     let id: number;
     try { id = N.createTexture(toJSON(desc)); } catch (e) { throw new TypeError(String((e as any)?.message ?? e)); }
     return new GPUTexture(id, desc);
@@ -653,11 +821,31 @@ export class GPUDevice extends EventTarget {
   /** @internal */ _create(fn: string, desc: any): number {
     try { return N[fn](toJSON(desc)); } catch (e) { throw new TypeError(String((e as any)?.message ?? e)); }
   }
-  /** @internal */ _async(fn: string, desc: any, C: any) {
-    let r: any;
-    try { r = N[fn](toJSON(desc)); } catch (e) { return Promise.reject(new TypeError(String((e as any)?.message ?? e))); }
-    if (r[1] !== null) return Promise.reject(new GPUPipelineError(r[1], { reason: "validation" }));
-    return Promise.resolve(new C(r[0], desc.label));
+  /** @internal */ async _async(fn: string, desc: any, C: any) {
+    const label = desc?.label;
+    let request: number | PipelineResult;
+    try {
+      const spec = toJSON(desc);
+      // An updated JS-only bundle may still run in an older host.
+      if (N.queuePipeline) {
+        request = N.queuePipeline(spec, fn === "createComputePipelineAsync" ? 1 : 0);
+      } else {
+        // Older hosts either invoke a callback or return [id, error] directly.
+        request = await new Promise<PipelineResult>(resolve => {
+          const result = N[fn](spec, (id: number, error: string | null) => resolve([id, error]));
+          if (result != null) resolve(result);
+        });
+      }
+    } catch (e) {
+      throw new TypeError(String((e as Error)?.message ?? e));
+    }
+    const [id, error, reason] = typeof request === "number"
+      ? await new Promise<PipelineResult>((resolve,reject) => wait(request, result => {
+        if (typeof result === "number") reject(new Error("Unexpected WebGPU pipeline response"));
+        else resolve(result);
+      })) : request;
+    if (error !== null) throw new GPUPipelineError(error, { reason: reason ?? "validation" });
+    return new C(id, label);
   }
 }
 
@@ -735,13 +923,36 @@ export class GPUCanvasContext {
 }
 
 /** The window canvas: renders into the host's frame texture (webgpu `set_window_target`). */
-export class WindowGpuCanvas {
+export class WindowGpuCanvas extends EventTarget implements CanvasHost {
+  id = "";
+  private windowSurface: boolean;
+  private _contextType?: string;
+  private attributes = new Map<string, string>();
+  /** @internal */ _onResize: CanvasHost["_onResize"] = null;
+  /** @internal */ _setSurface() {}
   style: Record<string, string> = {};
   /** @internal */ _cid = 0;
   /** @internal */ _w = -1;
   /** @internal */ _h = -1;
   /** @internal */ _ctx: GPUCanvasContext | null = null;
   /** @internal */ _context: any = null;
+  /** Document-created canvases start detached. A renderer can adopt one
+   * before it gets a context, leaving scratch canvases independent. */
+  constructor(windowSurface = true) {
+    super();
+    this.windowSurface = windowSurface;
+    if (!windowSurface) { this._w = 300; this._h = 150; }
+  }
+  /** @internal */ _attachWindow() {
+    if (this.windowSurface) return;
+    if (this._context) throw new Error("Cannot present a canvas that already has an offscreen context");
+    this.windowSurface = true;
+    N.canvasResize(this._id(), this._w, this._h);
+  }
+  private resize() {
+    if (this.windowSurface) N.canvasResize(this._id(), this._w, this._h);
+    else this._onResize?.(this._w, this._h);
+  }
   /** @internal */ _id() {
     if (!this._cid) this._cid = N.windowCanvas();
     return this._cid;
@@ -755,33 +966,45 @@ export class WindowGpuCanvas {
     N.canvasResize(this._id(), this._w, this._h);
   }
   get width() { this._init(); return this._w; }
-  set width(v: number) { this._init(); this._w = Math.max(0, v >>> 0); N.canvasResize(this._id(), this._w, this._h); }
+  set width(v: number) { this._init(); this._w = Math.max(0, v >>> 0); this.resize(); }
   get height() { this._init(); return this._h; }
-  set height(v: number) { this._init(); this._h = Math.max(0, v >>> 0); N.canvasResize(this._id(), this._w, this._h); }
-  get clientWidth() { const i = N.windowInfo(); return i[2] || g.innerWidth || this.width / (g.devicePixelRatio || 1); }
-  get clientHeight() { const i = N.windowInfo(); return i[3] || g.innerHeight || this.height / (g.devicePixelRatio || 1); }
+  set height(v: number) { this._init(); this._h = Math.max(0, v >>> 0); this.resize(); }
+  get clientWidth() { if (!this.windowSurface) return this.width; const i = N.windowInfo(); return i[2] || g.innerWidth || this.width / (g.devicePixelRatio || 1); }
+  get clientHeight() { if (!this.windowSurface) return this.height; const i = N.windowInfo(); return i[3] || g.innerHeight || this.height / (g.devicePixelRatio || 1); }
   get offsetWidth() { return this.clientWidth; }
   get offsetHeight() { return this.clientHeight; }
-  get isConnected() { return true; }
+  get isConnected() { return this.windowSurface; }
   getBoundingClientRect() {
     const w = this.clientWidth, h = this.clientHeight;
     return { x: 0, y: 0, left: 0, top: 0, width: w, height: h, right: w, bottom: h, toJSON() { return this; } };
   }
-  getContext(type: string) {
+  getContext(type: string, attrs?: unknown) {
+    if (!this.windowSurface) {
+      if (this._context) return this._contextType === type ? this._context : null;
+      const factory = surfaces.contextFactories.get(type);
+      if (!factory) return null;
+      this._contextType = type;
+      return this._context = factory(this, attrs);
+    }
     if (type !== "webgpu") return null;
     if (!this._ctx) { this._init(); this._ctx = new GPUCanvasContext(this, this._id(), false); this._context = this._ctx; }
     return this._ctx;
   }
-  addEventListener() {}
-  removeEventListener() {}
-  dispatchEvent() { return true; }
-  setAttribute() {}
-  getAttribute() { return null; }
-  removeAttribute() {}
-  hasAttribute() { return false; }
+  get ownerDocument() { return g.document; }
+  getRootNode() { return this.ownerDocument; }
+  override _eventParent() { return g.document instanceof EventTarget ? g.document : null; }
+  setAttribute(name: string, value: string) {
+    if (name === "id") this.id = String(value);
+    else this.attributes.set(name, String(value));
+  }
+  getAttribute(name: string) { return name === "id" ? this.id || null : this.attributes.get(name) ?? null; }
+  removeAttribute(name: string) { if (name === "id") this.id = ""; else this.attributes.delete(name); }
+  hasAttribute(name: string) { return this.getAttribute(name) !== null; }
   focus() {}
-  setPointerCapture() {}
-  releasePointerCapture() {}
+  private captured = new Set<number>();
+  setPointerCapture(pointerId: number) { this.captured.add(pointerId); }
+  hasPointerCapture(pointerId: number) { return this.captured.has(pointerId); }
+  releasePointerCapture(pointerId: number) { this.captured.delete(pointerId); }
   toDataURL(type?: string, quality?: number) { return surfaces.toDataURL ? surfaces.toDataURL(this as any, type, quality) : "data:,"; }
 }
 
@@ -790,6 +1013,8 @@ export class WindowGpuCanvas {
 export function installWebGPU() {
   N = g.__native?.gpu;
   if (!N) return;
+  if (N.raster === 1) Object.defineProperty(GPURenderPassEncoder.prototype, "_raster", {value: raster, configurable: true});
+  else if (GPURenderPassEncoder.prototype._raster === raster) delete GPURenderPassEncoder.prototype._raster;
   N.reportError ??= (_k: number, m: string) => console.warn("[webgpu]", m);
   const gpu = new GPU();
   Object.assign(g, {

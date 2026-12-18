@@ -25,7 +25,9 @@ fn pack_rc_inputs(p: vec4<f32>) -> RcInputs {
     // Infinite reverse-Z perspective, near 1 cm; zero is the sky (the frame's `view_to_clip`).
     let depth = select(0.0, 0.01 / max(v.z, 0.01), v.z > 0.0);
     let motion = -v.xy * vec2<f32>(L.isz.xy) / vec2<f32>(L.size.xy);
-    return RcInputs(vec4<f32>(color, 1.0), depth, motion, v.w);
+    // (The mask alone: twice the steps of the share an edit or the clock changed are with it, and a sign: live.wgsl
+    // `mask_pack`.)
+    return RcInputs(vec4<f32>(color, 1.0), depth, motion, abs(v.w) - 2.0 * floor(abs(v.w) * 0.5));
 }
 @fragment fn rc_upscale_inputs(@builtin(position) p: vec4<f32>) -> RcInputs {
     return pack_rc_inputs(p);
@@ -46,7 +48,12 @@ struct RcJointInputs {
     // jitter and visibility as the denoised frame. A mixed or moving medium stays in color.
     let direct = sample_emission(q);
     let overlay = medium_share(q) == 0.0 && (px.color.w == 0.0 || lum(direct) > max(0.001, 0.5 * lum(fb[q].rgb)));
-    let layer = select(vec3<f32>(0.0), base.color.rgb, overlay);
+    // The fog's light before the surface (the fog's volume: `compose` left this sample's in `fa`) is smooth and is
+    // the air's, not the surface's: it is the overlay's too, added over what the provider denoises (the overlay's
+    // colour is premultiplied: with no alpha it is added).
+    var air = vec3<f32>(0.0);
+    if (fog_on()) { air = clamp(fa[q].rgb / rc_radiance_unit(), vec3<f32>(0.0), base.color.rgb); }
+    let layer = select(air, base.color.rgb, overlay);
     let lighting = base.color.rgb - layer;
     // The bypass mask is 1 where denoising should be skipped (MetalFX's denoise-strength texture).
     return RcJointInputs(vec4<f32>(lighting, 1.0), base.depth, base.motion, base.reactive, vec4<f32>(layer, f32(overlay)), f32(overlay));

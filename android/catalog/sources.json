@@ -1,0 +1,26 @@
+{
+  "$comment": "The sources a ThreeRT build ships with. Each hosted title in a manifests folder is one self-contained threert.json under android/catalog/games/<slug>/threert.json, listed in origin.rank order.",
+  "sources": [
+    {
+      "id": "meshy.land",
+      "name": "Meshy Land",
+      "kind": "included",
+      "default": true,
+      "url": "https://meshy.land/",
+      "manifests": "games",
+      "updated": "Dec 18, 2026",
+      "collection": "Popular games and selected titles",
+      "description": "Three.js games published on Meshy Land, checked for ThreeRT."
+    },
+    {
+      "id": "device",
+      "name": "This device",
+      "kind": "local",
+      "description": "Open a self-contained JavaScript project from Files.",
+      "games": [
+        {"slug": "open", "title": "Open project", "genre": "Local", "author": "On device",
+         "hint": "Choose a bundled .js scene from your device", "badge": "Local"}
+      ]
+    }
+  ]
+}

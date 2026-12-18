@@ -256,6 +256,35 @@ fn meshes_hidden_and_shown_in_place_are_drawn_as_a_build_draws_them() {
     }
 }
 
+/// A group comes while the frames run, placed, with a group under it and a mesh under that: no rebuild, and the picture
+/// is a build's of the world with them. (A game spawns a thing as a group with its parts under it.)
+#[test]
+fn a_group_comes_placed_with_what_is_under_it_and_nothing_is_built_again() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let mut w = world();
+    let mut live = match open(&w) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    let before = picture(&mut live, 24);
+    w.set_object(40, "spawned".into(), None, Kind::Group, true, false).unwrap();
+    w.set_transform(40, Vec3::new(0.3, -0.5, 0.4), glam::Quat::from_rotation_z(0.4), Vec3::splat(1.5)).unwrap();
+    w.set_object(41, "arm".into(), Some(40), Kind::Group, true, false).unwrap();
+    w.set_transform(41, Vec3::new(0.1, 0.1, 0.2), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    w.set_object(42, "part".into(), Some(41), Kind::Mesh { geometry: 3, material: 5, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(42, Vec3::new(0.0, 0.0, 0.1), glam::Quat::from_rotation_y(0.3), Vec3::ONE).unwrap();
+    assert!(!live.commit(&mut w).unwrap(), "a group with a mesh under it: in place ({:?})", live.fallback);
+    let placed = live.sc.instances[live.sc.tables.retained.instance(42).expect("the mesh is an instance").instance as usize].world;
+    assert!((placed - w.world_matrix(42)).abs().to_cols_array().iter().all(|d| *d < 1e-6), "the mesh is where its groups put it: {placed:?}");
+    let mut fresh = open(&w).unwrap();
+    forget(&mut live);
+    let (a, b) = (picture(&mut live, 48), picture(&mut fresh, 48));
+    assert!(apart(&a, &b) < 0.5, "the picture is {:.2} steps from a build's", apart(&a, &b));
+    assert!(apart(&before, &b) > 0.5, "(and {:.2} from the one before: the mesh is seen)", apart(&before, &b));
+}
+
 /// A still mesh's first move is its instance's, in place, and it moves in place from then on: one that emits (its
 /// emitters are moving ones from now on), a plain one, a group of two, and a lamp built without size that is given
 /// one. With and without a light tree. After each: no rebuild, the light list is its triangles, the picture is a
@@ -1339,3 +1368,41 @@ fn thin_walled_glass_and_unmapped_emission_preserve_straight_rays_and_display_br
 }
 
 
+
+/// A cutout's map is of its texture's alpha (cutout.rs `map_key`). A material function that leaves the opacity
+/// alone leaves the alpha the texture's: the cutout's row has its run under such a function, where the function
+/// comes in an edit and at a build. One that writes the opacity gives the alpha itself, which no map says: the row
+/// has no run at a build, and loses it where the function's text comes to write the opacity in an edit (the rays
+/// that go by the maps then ask the function: trace_hw.wgsl `trace`).
+#[test]
+fn a_cutouts_map_is_kept_under_a_function_that_leaves_its_opacity() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let mat = |function: Option<&str>| -> crate::desc::Material {
+        let shader = function.map(|id| serde_json::json!({ "id": id, "params": [], "textures": [] }));
+        serde_json::from_value(serde_json::json!({ "name": "cut", "color": [0.8, 0.8, 0.8], "opacity": 0.9, "alphaTest": 0.5, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true, "shader": shader })).unwrap()
+    };
+    let function = |body: &str| format!("fn mf_tint(i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    var o = base;\n    {body}\n    return o;\n}}\n");
+    // Whether each cutout row of the scene has a run (the wall's is the one cutout).
+    let runs = |c: &LiveCore| -> Vec<bool> { c.sc.rows.iter().filter(|r| r[0] & scene::ROW_CUTOUT != 0).map(|r| crate::cutout::row_run(r).is_some()).collect() };
+    let mut w = world();
+    w.set_material(6, mat(None));
+    w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 2, material: 6, own_blas: true, materials: vec![] }, true, false).unwrap();
+    let mut live = match open(&w) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    assert_eq!(runs(&live), [true], "a cutout has its map");
+    // A function that writes the colour: the alpha is the material's as before.
+    w.set_shader("tint", function("o.base = vec3<f32>(0.9, 0.05, 0.05);"), String::new());
+    w.set_material(6, mat(Some("tint")));
+    assert!(!live.commit(&mut w).unwrap(), "a function that leaves the opacity: in place ({:?})", live.fallback);
+    assert_eq!(runs(&live), [true], "the map is kept under a function that leaves the opacity");
+    assert_eq!(runs(&open(&w).unwrap()), [true], "and a build makes it");
+    // Its text comes to write the opacity: the map is not the alpha any more.
+    w.set_shader("tint", function("o.opacity = 1.0;"), String::new());
+    assert!(!live.commit(&mut w).unwrap(), "the function's text changed: in place ({:?})", live.fallback);
+    assert_eq!(runs(&live), [false], "the map is dropped where the function comes to write the opacity");
+    assert_eq!(runs(&open(&w).unwrap()), [false], "and a build makes none");
+}

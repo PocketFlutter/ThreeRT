@@ -14,6 +14,7 @@ pub mod denoise;
 pub mod cutout;
 pub mod desc;
 pub mod files;
+pub mod fn_text;
 pub mod gpu;
 pub mod heap;
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,7 +48,7 @@ pub mod texpack;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 pub mod view;
 pub mod physics;
-pub mod pipeline_cache;
+pub use threert_gpu::pipeline_cache;
 pub mod voxel;
 pub mod world;
 
@@ -63,6 +64,11 @@ pub fn default_presets_dir() -> PathBuf {
         if p.join("cinematic.json").exists() {
             return p;
         }
+    }
+    // Unit tests also run with CARGO_TARGET_DIR outside the checkout.
+    #[cfg(test)]
+    if let Some(root) = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        return root.join("presets");
     }
     PathBuf::from("presets")
 }
@@ -761,6 +767,7 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
         // (`gpu::KernelBufs::place`, with what is traced into.)
         live_first: [[0; 4]; 2],
         live_len: [0; 4],
+        before: [sc.time, 0.0, 0.0, 0.0],
     };
     let mut params = params;
     params.set_preset(&sc.preset.native, &cam.exposure);
@@ -859,7 +866,7 @@ fn unit_trees(sc: &mut scene::Scene) -> Vec<Option<units::MeshTree>> {
             continue;
         }
         let rest = &sc.skin_rest[s];
-        let bind: Vec<[Vec3A; 3]> = sc.skin_sources[s].iter().map(|c| c.map(|c| Vec3A::from(skin::skin_corner(&c, rest).0))).collect();
+        let bind: Vec<[Vec3A; 3]> = sc.skin_sources[s].iter().map(|c| c.map(|c| Vec3A::from(skin::skin_corner(&c, rest, &sc.morphs).0))).collect();
         match units::mesh_tree(&bind) {
             Ok(t) => {
                 sc.skin_sources[s] = t.order.iter().map(|&i| sc.skin_sources[s][i as usize]).collect();
@@ -1687,7 +1694,7 @@ mod units_tests {
     fn the_indexed_geometry_is_the_scenes_triangles() {
         let mut w = world();
         for (id, x) in [(30, -0.7), (31, 0.7)] {
-            let pose = crate::desc::Animation { clip: "bend".into(), time: 0.25 * (id - 29) as f32, r#loop: true, nodes: Default::default() };
+            let pose = crate::desc::Animation { clip: "bend".into(), time: 0.25 * (id - 29) as f32, r#loop: true, nodes: Default::default(), ..Default::default() };
             w.set_object(id, format!("arm{id}"), None, Kind::Model { uri: "tests/render/data/skin-blend.glb".into(), nodes: None, animation: Some(pose), functions: vec![] }, true, false).unwrap();
             w.set_transform(id, Vec3::new(x, -1.0, 0.8), Quat::IDENTITY, Vec3::splat(2.0)).unwrap();
         }

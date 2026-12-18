@@ -20,6 +20,9 @@ pub struct Canvas {
     pub owned: Option<(u32, wgpu::Texture)>,
     /// texture id handed out since the last frame boundary (0 = none)
     pub current: u32,
+    /// Direct views expire on presentation. Waiting for JS GC can keep an
+    /// old swapchain image alive across DXGI ResizeBuffers and fail resize.
+    pub direct_views: Vec<u32>,
     /// the current texture still needs its implicit clear (first pass loads → clears)
     pub pending_clear: bool,
 }
@@ -32,7 +35,7 @@ pub struct Target {
 
 impl Canvas {
     pub fn new(window: bool, width: u32, height: u32) -> Self {
-        Canvas { window, width, height, config: None, owned: None, current: 0, pending_clear: false }
+        Canvas { window, width, height, config: None, owned: None, current: 0, direct_views: Vec::new(), pending_clear: false }
     }
 
     /// Drop textures (unconfigure / resize / reset). Removes our slab entries; JS objects for
@@ -48,6 +51,9 @@ impl Canvas {
     /// End of a frame: the current texture is "presented"; the next getCurrentTexture starts a
     /// new one (owned textures are reused but cleared again).
     pub fn release_current(&mut self, slab: &mut Slab) {
+        for id in self.direct_views.drain(..) {
+            slab.remove(id);
+        }
         if self.current != 0 && self.owned.as_ref().map(|o| o.0) != Some(self.current) {
             // a host target registered for this frame
             slab.remove(self.current);
@@ -101,6 +107,7 @@ impl Canvas {
                     let usage = usage_for(cfg.usage);
                     let size = wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 };
                     let tex = dev.create_texture(&wgpu::TextureDescriptor {
+                        texture_binding_view_dimension: None,
                         label: Some("canvas"),
                         size,
                         mip_level_count: 1,
@@ -181,8 +188,8 @@ impl Blitter {
         let format = dst.format();
         let key = (format, opaque);
         if !self.pipelines.iter().any(|(k, _)| *k == key) {
-            let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&self.layout], push_constant_ranges: &[] });
-            let fs = match (format.is_srgb(), opaque) {
+            let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&self.layout)], immediate_size: 0 });
+            let fs = match (format.has_srgb_suffix(), opaque) {
                 (false, false) => "fs",
                 (false, true) => "fs_opaque",
                 (true, false) => "fs_srgb",
@@ -201,7 +208,7 @@ impl Blitter {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
                 }),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             });
             self.pipelines.push((key, p));
@@ -218,7 +225,7 @@ impl Blitter {
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("canvas blit"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: &target, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
                 ..Default::default()
             });
             pass.set_pipeline(pipeline);

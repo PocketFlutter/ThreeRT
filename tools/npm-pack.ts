@@ -1,5 +1,6 @@
-// The npm packages: @threert/scene, @threert/gameplay and @threert/voxel as they are published, in out/npm/<name>/.
-//   node tools/npm-pack.ts                      build and check all three
+// The npm packages: @threert/scene, @threert/gameplay, @threert/voxel and @threert/three as they are published, in
+// out/npm/<name>/.
+//   node tools/npm-pack.ts                      build and check all four
 //   node tools/npm-pack.ts --publish [--tag t]  then publish the ones whose version npm does not have yet (the npm
 //                                               workflow does; from a terminal npm asks for the account's second factor)
 //   node tools/npm-pack.ts --version x.y.z      another version than the root package.json's (a trial; not written back)
@@ -30,7 +31,14 @@ if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version ?? "")) throw new Error(`v
 const SDK_NAMES = ["scene", "gameplay", "voxel"]; // scene first: the others are built against its declarations
 const NAMES = [...SDK_NAMES, "three"];
 const REPO = "https://github.com/meshy-dev/ThreeRT";
-const run = (cmd: string, argv: string[], cwd: string, stdio: "inherit" | "pipe" = "inherit") => execFileSync(cmd, argv, { cwd, stdio: stdio === "pipe" ? ["ignore", "pipe", "pipe"] : "inherit", encoding: "utf8" });
+const run = (cmd: string, argv: string[], cwd: string, stdio: "inherit" | "pipe" = "inherit") => {
+  // On Windows npm is a .cmd shim, which execFileSync cannot invoke directly.
+  if (cmd === "npm" && process.platform === "win32") {
+    argv = [process.env.npm_execpath ?? join(process.execPath, "../node_modules/npm/bin/npm-cli.js"), ...argv];
+    cmd = process.execPath;
+  }
+  return execFileSync(cmd, argv, { cwd, stdio: stdio === "pipe" ? ["ignore", "pipe", "pipe"] : "inherit", encoding: "utf8" });
+};
 /** A step whose own output says what went wrong: no stack on top of it. */
 const step = (what: string, cmd: string, argv: string[], cwd: string) => {
   try { run(cmd, argv, cwd); } catch { console.error(`npm-pack: ${what} failed`); process.exit(1); }
@@ -100,7 +108,17 @@ function build(name: string): string {
     repository: { type: "git", url: `git+${REPO}.git`, directory: `packages/${name}` },
     bugs: `${REPO}/issues`,
     type: "module",
-    exports: { ".": { types: "./dist/index.d.ts", default: "./dist/index.js" } },
+    exports: {
+      ".": { types: "./dist/index.d.ts", default: "./dist/index.js" },
+      // @threert/three/path: the path tracer (the same as "."). @threert/three/tsl: node materials (the renderer with their compiler). @threert/three/nodes: the nodes an
+      // application's materials use (three.js's node system and nothing of the renderer: a browser preview loads it).
+      ...(name === "three" ? {
+        "./path": { types: "./dist/path.d.ts", default: "./dist/path.js" },
+        "./tsl": { types: "./dist/tsl.d.ts", default: "./dist/tsl.js" },
+        "./nodes": { types: "./dist/nodes.d.ts", default: "./dist/nodes.js" },
+        "./hybrid": { types: "./dist/hybrid.d.ts", default: "./dist/hybrid.js" },
+      } : {}),
+    },
     main: "./dist/index.js",
     types: "./dist/index.d.ts",
     files: ["dist"],
@@ -178,11 +196,21 @@ function checkThree(threeDir: string): void {
   writeFileSync(join(project, "package.json"), JSON.stringify({ name: "check-three", private: true, type: "module" }));
   run("npm", ["install", "--silent", "--no-audit", "--no-fund", "--ignore-scripts", "--legacy-peer-deps", tarball], project);
   // Link peer `three` and `@types/three` from root/node_modules so offline strict typechecking & execution run cleanly.
-  symlinkSync(join(root, "node_modules/three"), join(project, "node_modules/three"), "dir");
+  const dirLink = process.platform === "win32" ? "junction" : "dir";
+  symlinkSync(join(root, "node_modules/three"), join(project, "node_modules/three"), dirLink);
   mkdirSync(join(project, "node_modules/@types"), { recursive: true });
-  symlinkSync(join(root, "node_modules/@types/three"), join(project, "node_modules/@types/three"), "dir");
+  symlinkSync(join(root, "node_modules/@types/three"), join(project, "node_modules/@types/three"), dirLink);
   writeFileSync(join(project, "use-three.ts"), `import * as THREE from "three";
-import { ThreeRTRenderer, ThreeRTSkyAtmosphere, PMREMGenerator } from "@threert/three";
+import { PathTracedRenderer, type PathTracedRendererParameters, ThreeRTSkyAtmosphere, PMREMGenerator } from "@threert/three/path";
+import { PathTracedRenderer as RootRenderer } from "@threert/three";
+import { MeshStandardNodeMaterial } from "three/webgpu";
+import { float, fwidth, positionWorld, sin, uv } from "three/tsl";
+import { PathTracedRenderer as TSLPathTracedRenderer, compileNodeMaterial } from "@threert/three/tsl";
+import { rayTraced } from "@threert/three/nodes";
+import { createHybridPass, enableHybridRayTracing, enableRayTracing, rayTracingOptions } from "@threert/three/hybrid";
+
+if (RootRenderer !== PathTracedRenderer) throw new Error("@threert/three and its ./path entry export different renderers");
+if (typeof createHybridPass !== "function" || typeof enableHybridRayTracing !== "function" || enableRayTracing !== enableHybridRayTracing || rayTracingOptions({ quality: "ultra" }).rayScale !== 1) throw new Error("Missing @threert/three/hybrid entry point");
 
 const calls: string[] = [];
 const engine = {
@@ -191,6 +219,8 @@ const engine = {
   texture() { calls.push("texture"); },
   shader() { calls.push("shader"); },
   volumeFunction() { calls.push("volumeFunction"); },
+  particleFunction() { calls.push("particleFunction"); },
+  particleData() { calls.push("particleData"); },
   object() { calls.push("object"); },
   remove() { calls.push("remove"); },
   transform() { calls.push("transform"); },
@@ -205,7 +235,9 @@ const engine = {
   settings() { calls.push("settings"); },
 };
 
-const renderer = new ThreeRTRenderer({ engine });
+const parameters: PathTracedRendererParameters = { engine };
+const renderer = new PathTracedRenderer(parameters);
+if (!renderer.isPathTracedRenderer) throw new Error("Missing path tracer marker");
 renderer.setSize(640, 360);
 const pmrem = new PMREMGenerator(renderer);
 pmrem.dispose();
@@ -223,6 +255,21 @@ renderer.render(scene, camera);
 if (!calls.includes("geometry") || !calls.includes("material") || !calls.includes("environment") || !calls.includes("settings")) {
   throw new Error("@threert/three tarball did not drive engine as expected");
 }
+if (calls.includes("shader")) throw new Error("@threert/three sent a material function for a scene without one");
+
+// A node material (TSL), compiled by the package's ./tsl entry.
+const banded = new MeshStandardNodeMaterial();
+banded.roughnessNode = sin(positionWorld.y.mul(8)).mul(0.4).add(0.5);
+scene.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), banded));
+const nodes = new TSLPathTracedRenderer(parameters);
+nodes.render(scene, camera);
+if (!calls.includes("shader")) throw new Error("@threert/three/tsl did not compile a node material into a material function");
+
+// A node of the path tracer's own (./nodes): the rasterizer's reads screen-space derivatives, and is not built here.
+const edged = new MeshStandardNodeMaterial();
+edged.roughnessNode = rayTraced(fwidth(uv().x), float(0.5));
+const made = compileNodeMaterial(edged);
+if (made.dropped.length !== 0 || !made.code.includes("o.roughness = 0.5;")) throw new Error("@threert/three/nodes: rayTraced did not give the compiler the path tracer's node");
 `);
   for (const [module, moduleResolution] of [["esnext", "bundler"], ["nodenext", "nodenext"]]) {
     writeFileSync(join(project, "tsconfig.json"), JSON.stringify({
@@ -235,7 +282,13 @@ if (!calls.includes("geometry") || !calls.includes("material") || !calls.include
     step(`@threert/three check's typecheck (${moduleResolution})`, process.execPath, [tsc, "-p", project], project);
   }
   step("@threert/three check's run", process.execPath, ["use-three.ts"], project);
-  console.log("check-three: @threert/three tarball installs, typechecks (bundler + nodenext) and renders a THREE.Scene in Node");
+  // ./nodes is what an application's materials import in a browser preview too: it loads three.js, nothing of the package.
+  const nodes = readFileSync(join(project, "node_modules/@threert/three/dist/nodes.js"), "utf8");
+  const loads = [...nodes.matchAll(/^(?:import|export)\b[^;]*?\bfrom\s+"([^"]+)"/gm)].map((m) => m[1]!);
+  if (loads.length === 0) throw new Error("@threert/three/nodes: no import found in dist/nodes.js (this check reads them by their form)");
+  const others = loads.filter((from) => !from.startsWith("three/"));
+  if (others.length > 0) throw new Error(`@threert/three/nodes loads ${others.join(", ")}: it is to load three.js alone`);
+  console.log("check-three: @threert/three tarball installs, typechecks (bundler + nodenext), renders a THREE.Scene, compiles a node material in Node, and its ./nodes entry loads three.js alone");
 }
 
 const dirs = NAMES.map(build);

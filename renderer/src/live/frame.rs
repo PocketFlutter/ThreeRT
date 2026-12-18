@@ -148,6 +148,8 @@ pub(super) struct RadianceCache {
 /// Share of the pixels showing translucent particles whose nearest hit trains the volume voxels (up to
 /// gpu::VOLUME_TRAIN_CAP points per frame).
 pub(super) const VOLUME_TRAIN_SHARE: f32 = 1.0 / 8.0;
+/// How far the fog's volume reaches where the fog names no volumetric range, m (pathtrace.wgsl `FOG_REACH`).
+const FOG_REACH: f32 = 128.0;
 /// Media voxel training points per frame (pathtrace.wgsl MEDIA_TRAIN_POINTS).
 pub(super) const MEDIA_TRAIN_POINTS: u32 = 4096;
 pub(super) struct Profile {
@@ -204,7 +206,7 @@ impl LiveCore {
     /// (`Gpu::warm_kernel`): the frame does not wait for a compile, and what the new kernel draws (fog, a clear
     /// coat, a function) comes when it is ready. A view's first kernel is its load's. In lockstep a frame is its
     /// world's alone, and a browser has no other thread: there the frame makes its kernel itself.
-    fn choose_kernel(&mut self, guides: bool, out_guides: bool) {
+    fn choose_kernel(&mut self, guides: bool, out_guides: bool, fog: bool) {
         let wanted = &self.sc.up.kernel;
         let key = |k: &gpu::Kernel| (k.features, k.hash, k.approx);
         if self.kernel.as_ref().is_some_and(|k| key(k) == key(wanted)) {
@@ -223,6 +225,9 @@ impl LiveCore {
         }
         if out_guides {
             passes.push("guides");
+        }
+        if fog && wanted.features & gpu::F_VOLUME != 0 {
+            passes.push("fog_cells");
         }
         if wanted.features & gpu::F_MEDIA != 0 {
             passes.extend(["media_train", "media_composite"]);
@@ -301,16 +306,9 @@ impl LiveCore {
         self.render_present(spp, |e, out, _| extra(e, out));
     }
 
+    /// A frame; `extra` adds to its last encoder with the output's pixels and, where a frame was generated before
+    /// this one (`frame_gen`), that frame's.
     pub fn render_present(&mut self, spp: u32, extra: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, Option<&wgpu::Buffer>)) {
-        self.render_present_paced(spp, None, extra);
-    }
-
-    pub fn render_present_paced(
-        &mut self,
-        spp: u32,
-        mut mid_present: Option<&mut dyn FnMut(&gpu::Gpu)>,
-        extra: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, Option<&wgpu::Buffer>),
-    ) {
         // A dynamic sky's bake that finished since the last frame (time of day).
         self.take_sky();
         // Runs of the light list retired since the last frame: their records say so, and the weights follow.
@@ -335,9 +333,17 @@ impl LiveCore {
         // jittered (pathtrace.wgsl `guides`), the lighting on the traced grid at fixed places, and the output
         // composed from both and kept in a history of its own (live.wgsl `gcompose`, `gupscale`).
         let decoupled = reconstruction.composes_output() && (iw, ih) != (w, h) && self.view_mode == 0;
-        if decoupled {
-            self.ensure_guides(self.sc.up.kernel.features & gpu::F_MEDIA != 0);
-        }
+        // The fog's scattered light in a volume of the view's own (live.wgsl "The fog's volume"), in a scene whose fog
+        // scatters light: wherever the frame's lighting is filtered and composed here, and where a joint denoiser
+        // takes it (which has the fog's light as its overlay, not in the signal it denoises: reconstruction.wgsl
+        // `rc_joint_inputs`). `off` keeps the light in the sample, and a view mode shows the traced grid's buffers as
+        // the kernel left them. Its cells' records are the last of the direct light's buffer: after the guides, and
+        // the medium's in a scene that has media, where the output is composed from them, else after the traced
+        // pixels' direct light.
+        let fog = self.sc.up.kernel.features & gpu::F_VOLUME != 0 && (!reconstruction.raw_signal() || reconstruction.guides()) && self.view_mode == 0;
+        let guides_end: u32 = if !decoupled { 1 } else if self.sc.up.kernel.features & gpu::F_MEDIA != 0 { 4 } else { 3 };
+        let fog_slot = guides_end;
+        self.ensure_direct((guides_end + fog as u32) as u64);
         self.ensure_first(iw as u64 * ih as u64);
         self.ensure_deferred(iw as u64 * ih as u64);
         let has_resampled = {
@@ -380,7 +386,7 @@ impl LiveCore {
         let zoom_cut = log_zoom.abs() > 0.35 && (log_zoom - expected_zoom).abs() > 0.35;
         let cut = pos_cut || rot_cut || zoom_cut;
         // (Objects moved this frame: re-posed triangles or moved instances, e.g. a crowd's walkers.)
-        let blur = self.blur.0 > 0.0 && (moved || self.pose_reposed || self.inst_moved) && !cut;
+        let blur = self.blur.0 > 0.0 && (moved || self.pose_reposed || self.vertex_ran || self.inst_moved) && !cut;
         // Camera motion is reprojected exactly (disocclusions are rejected per pixel), so history survives motion;
         // the cap only bounds smearing of view-dependent shading (glossy reflections).
         // Diffuse lighting reprojects exactly with the camera; view-dependent specular is handled per pixel (temporal pass).
@@ -445,6 +451,11 @@ impl LiveCore {
             self.keep_prev_spans(&spans);
         }
         self.pose_reposed = false;
+        if !self.vertex_ran && !self.vertex_spans.is_empty() {
+            let spans = std::mem::take(&mut self.vertex_spans);
+            self.keep_prev_spans(&spans);
+        }
+        self.vertex_ran = false;
         // Likewise the instances the last update moved: their previous-frame rows become the current ones.
         if !self.inst_moved && !self.inst_moving.is_empty() {
             let size = std::mem::size_of::<scene::GpuInstance>() as u64;
@@ -455,7 +466,7 @@ impl LiveCore {
             }
         }
         self.inst_moved = false;
-        self.choose_kernel(reconstruction.guides(), decoupled);
+        self.choose_kernel(reconstruction.guides(), decoupled, fog);
         let g = &self.g;
         let kernel = self.kernel.as_ref().unwrap_or(&self.sc.up.kernel);
         let t_submit = Instant::now();
@@ -465,6 +476,11 @@ impl LiveCore {
         let media = kernel.features & gpu::F_MEDIA != 0 && self.sc.up.media_hidden.borrow().iter().any(|h| !h);
         let media_train = (media && self.cache.is_some()).then(|| g.kernel_pass(kernel, "media_train"));
         let media_composite = media.then(|| g.kernel_pass(kernel, "media_composite"));
+        // (The fog's cells, where the kernel the frame runs has the fog: a quarter of them lit a frame.)
+        let fog_cells = (fog && kernel.features & gpu::F_VOLUME != 0).then(|| g.kernel_pass(kernel, "fog_cells"));
+        let (fog_x, fog_y, fog_z) = layout::fog_grid(w, h);
+        // (All of them in a frame whose volume has no history to take up.)
+        let fog_phase = if self.reset || cut || !self.prev_fog { 4 } else { self.frame & 3 };
         // The pixels a sample's trace leaves at the radiance cache (pathtrace.wgsl `finish`).
         let finish = self.targets.kernel.deferred.as_ref().filter(|_| self.cache.is_some()).map(|d| (g.kernel_pass(kernel, "finish"), d));
         // The frame's camera rays, before its paths (pathtrace.wgsl `first_hit`).
@@ -610,7 +626,11 @@ impl LiveCore {
                 p.cache = [mode, samples, frames, 0.0];
             }
             p.cache[3] = decoupled as u32 as f32;
+            // (The fog's volume: one more than its cells' records' slot, pathtrace.wgsl `fog_cell_at`; and its grid.)
+            p.vol[3] = if fog { (fog_slot + 1) as f32 } else { 0.0 };
+            p.ltree[0] = f32::from_bits(fog_x | fog_y << 10 | fog_phase << 20 | fog_z << 23);
             p.time[0] = shader_time(self.time);
+            p.before[0] = self.drawn_time;
             p.cam_pos = [cam.pos.x, cam.pos.y, cam.pos.z, cam.tan_half_fov];
             p.cam_fwd = [cam.fwd.x, cam.fwd.y, cam.fwd.z, self.aspect];
             p.cam_right = [cam.right.x, cam.right.y, cam.right.z, 0.0];
@@ -684,7 +704,10 @@ impl LiveCore {
                     _ => None,
                 };
                 let blas_ts = self.profile.as_ref().map(|p| (&p.queries, n * 2 + 2));
-                g.run_particles(&self.sc.up, cam.pos.to_array(), cam.fwd.to_array(), shader_time(self.time), self.frame_dt, b.time[2], b.time[1], &mut e, pass_ts, blas_ts);
+                // (A pixel of the output: the view's size, whatever grid is traced. The translucency pass draws per
+                // traced pixel: `tl` below.)
+                let view = gpu::ParticleView::new(cam.pos.to_array(), cam.fwd.to_array(), cam.up.to_array(), cam.tan_half_fov, self.h, Some(ih));
+                g.run_particles(&self.sc.up, &view, shader_time(self.time), self.frame_dt, b.time[2], b.time[1], &mut e, pass_ts, blas_ts);
             }
             // The particles' emitters in the light list, where the passes above placed them.
             if let (Some(f), 0) = (&self.sc.up.fills.particles, k) {
@@ -721,14 +744,13 @@ impl LiveCore {
                 e = g.device.create_command_encoder(&Default::default());
             }
             {
-                let pace_split = !split && k == 0 && mid_present.is_some();
                 let begin = |i: u32| gp.is_none().then_some(i);
                 let tw = match (&self.profile, &self.timer, timed) {
                     (Some(_), _, _) => stage(1),
                     (None, Some(t), Some(slot)) if k == 0 => Some(wgpu::ComputePassTimestampWrites {
                         query_set: &t.queries,
                         beginning_of_pass_write_index: begin(slot as u32 * TIMER_QUERIES),
-                        end_of_pass_write_index: (!pace_split).then_some(slot as u32 * TIMER_QUERIES + 1),
+                        end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 1),
                     }),
                     _ => None,
                 };
@@ -750,23 +772,6 @@ impl LiveCore {
                 }
                 pass.set_pipeline(&pipeline);
                 pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
-                if pace_split {
-                    drop(pass);
-                    g.queue.submit([e.finish()]);
-                    if let Some(cb) = mid_present.take() {
-                        cb(g);
-                    }
-                    e = g.device.create_command_encoder(&Default::default());
-                    let tw_rest = match (&self.profile, &self.timer, timed) {
-                        (None, Some(t), Some(slot)) => Some(wgpu::ComputePassTimestampWrites {
-                            query_set: &t.queries,
-                            beginning_of_pass_write_index: None,
-                            end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 1),
-                        }),
-                        _ => None,
-                    };
-                    pass = kernel_compute_pass(&mut e, "live trace rest", tw_rest, scene, targets);
-                }
                 if use_adaptive_guides {
                     if split {
                         drop(pass);
@@ -831,7 +836,7 @@ impl LiveCore {
                 if let (Some(p), true, true) = (&self.profile, last, media_composite.is_some()) {
                     drop(pass);
                     pass = kernel_compute_pass(&mut e, "media", Some(wgpu::ComputePassTimestampWrites { query_set: &p.grid.0, beginning_of_pass_write_index: Some(4), end_of_pass_write_index: Some(5) }), scene, targets);
-                } else if split && ((guides.is_some() && last) || media_train.is_some()) {
+                } else if split && ((guides.is_some() && last) || media_train.is_some() || (fog_cells.is_some() && k == 0)) {
                     drop(pass);
                     staged |= 1 << 8;
                     pass = kernel_compute_pass(&mut e, "trace rest", stage(8), scene, targets);
@@ -839,6 +844,10 @@ impl LiveCore {
                 if let (Some(guides), true) = (&guides, last) {
                     pass.set_pipeline(guides);
                     pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                }
+                if let (Some(fc), 0) = (&fog_cells, k) {
+                    pass.set_pipeline(fc);
+                    pass.dispatch_workgroups(if fog_phase == 4 { fog_x.div_ceil(4) } else { fog_x.div_ceil(4).div_ceil(4) }, fog_y.div_ceil(4), fog_z.div_ceil(4));
                 }
                 if let (Some(mt), 0) = (&media_train, k) {
                     pass.set_pipeline(mt);
@@ -854,9 +863,6 @@ impl LiveCore {
                 e.copy_buffer_to_buffer(&p.grid.1, wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT, &p.grid.2, 32, 16);
             }
             g.queue.submit([e.finish()]);
-        }
-        if let Some(cb) = mid_present.take() {
-            cb(g);
         }
         let b = &self.bloom;
         // Motion blur's length over this frame's motion: the shutter is open `amount` of a frame; with a target
@@ -894,10 +900,16 @@ impl LiveCore {
             dof: dof_params(self.view.dof.as_ref(), cam.tan_half_fov, w, h),
             jit: [jitter.0, jitter.1, guide_jitter.0, guide_jitter.1],
             state: [1 - self.frame % 2, decoupled as u32, media as u32, (decoupled && self.prev_decoupled) as u32],
-            lt: [tile_at.0, tile_at.1, 0, layout::light_tiles(iw)],
+            lt: [tile_at.0, tile_at.1, if fog { (fog_slot + 1) | (self.prev_fog as u32) << 8 } else { 0 }, layout::light_tiles(iw)],
             lens: self.lens,
             lens2: self.lens2,
             lens3: self.lens3,
+            fog: self.sc.base.fog,
+            fogv: [self.sc.base.vol[0], self.sc.base.vol[2].max(1e-3), if self.sc.base.vol2[3] > 0.0 { self.sc.base.vol2[3] } else { FOG_REACH }, (self.sc.base.vol2[3] <= 0.0) as u32 as f32],
+            fogt: [self.sc.base.vol2[0], self.sc.base.vol2[1], self.sc.base.vol2[2], 0.0],
+            fogc: [fog_x, fog_y, fog_z, fog_phase],
+            tone: self.tone.tone,
+            grade: self.tone.grade,
         };
         g.queue.write_buffer(&self.targets.params, 0, bytemuck::bytes_of(&lp));
         // Custom WGSL post passes (`PostFunction`): prepared only when the scene binds active shaders in lit view.
@@ -988,7 +1000,7 @@ impl LiveCore {
         };
         // Which passes this frame dispatches: each as it would run alone, then the native tier's fused passes in place of
         // their parts (layout::FUSED).
-        let base = |name: &str| !reconstruction.skips(name) && (self.view_mode != 0 || !layout::VIEW_MODE_PASSES.contains(&name)) && (tiles_on || name != layout::LIGHT_TILES_PASS) && decoupled_runs(decoupled, name);
+        let base = |name: &str| !reconstruction.skips(name) && (self.view_mode != 0 || !layout::VIEW_MODE_PASSES.contains(&name)) && (tiles_on || name != layout::LIGHT_TILES_PASS) && decoupled_runs(decoupled, name) && (fog || !layout::FOG_PASSES.contains(&name));
         let fuse = self.fuse_passes && self.g.is_native_tier();
         let runs = |name: &str| layout::runs_fused(name, fuse, base);
         if let Some(p) = &self.profile {
@@ -1045,7 +1057,7 @@ impl LiveCore {
                     tl_dispatch(&mut pass, true);
                     continue;
                 }
-                if reconstruction.skips(name) || (self.view_mode == 0 && layout::VIEW_MODE_PASSES.contains(name)) || (!tiles_on && *name == layout::LIGHT_TILES_PASS) || (!decoupled && layout::DECOUPLED_PASSES.contains(name)) {
+                if reconstruction.skips(name) || (self.view_mode == 0 && layout::VIEW_MODE_PASSES.contains(name)) || (!tiles_on && *name == layout::LIGHT_TILES_PASS) || (!decoupled && layout::DECOUPLED_PASSES.contains(name)) || (!fog && layout::FOG_PASSES.contains(name)) {
                     continue;
                 }
                 if *name == "post" && post_fx_count > 0 {
@@ -1108,7 +1120,13 @@ impl LiveCore {
         let done = g.queue.submit(before_post.into_iter().flatten().chain(before_present.into_iter().flatten()).chain([e.finish()]));
         if provider_failed { self.history_len = 1.0; }
         if let Some(c) = &self.rendering_control { c.publish(self.rendering_status()); }
-        self.inflight.push_back(done);
+        self.inflight.extend(done);
+        self.drawn_time = shader_time(self.time);
+        // The frame after an edit that changed a material is this one: its record points at the one before no more.
+        for mi in self.sc.tables.settle_edited() {
+            let at = mi as u64 * std::mem::size_of::<crate::scene::GpuMaterial>() as u64;
+            self.sc.up.heap.write(&self.g.queue, Table::Materials, at, bytemuck::bytes_of(&self.sc.tables.materials[mi as usize]));
+        }
         self.cpu_wait_ms = waited;
         if let (Some((read, state)), true) = (&self.guard_read, guard_free) {
             let state = state.clone();
@@ -1201,6 +1219,7 @@ impl LiveCore {
         self.shown_spp = spp.max(1);
         self.prev_isz = (iw, ih);
         self.prev_decoupled = decoupled;
+        self.prev_fog = fog;
         self.lreuse_fresh = !ran_lreuse;
         self.ireuse_fresh = !ran_ireuse;
         let cu = cam.uniform(self.aspect);

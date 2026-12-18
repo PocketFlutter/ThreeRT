@@ -1,5 +1,5 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
-//! The Web Audio subset pages use, mixed into the default output device (AUHAL): oscillators,
+//! The Web Audio subset pages use, mixed into the default output device (AUHAL or AAudio): oscillators,
 //! buffer sources, gains, biquad filters, a dynamics compressor and a stereo panner, with
 //! AudioParam automation, in stereo.
 //!
@@ -69,58 +69,68 @@ impl Ev {
     }
 }
 
-/// Value of an automation timeline at time `t` (Web Audio §1.6.3). `evs` is sorted by time.
-pub fn param_value(evs: &[Ev], intrinsic: f32, t: f64) -> f32 {
-    // the last event at or before t
-    let i = evs.partition_point(|e| e.time() <= t);
-    let (prev, next) = (i.checked_sub(1).map(|j| (j, evs[j])), evs.get(i));
-    if let Some(&next) = next {
-        if let Ev::Linear { t: t1, v: v1, t0: sched } | Ev::Exp { t: t1, v: v1, t0: sched } = next {
-            // A ramp runs from the previous event (or, with none, from when it was scheduled).
-            let (ta, va) = match prev {
-                Some((j, e)) => (e.time(), end_value(&evs[..=j], intrinsic)),
-                None => (sched.min(t1), intrinsic),
-            };
-            if t1 <= ta {
-                return v1;
-            }
-            let x = ((t - ta) / (t1 - ta)).clamp(0.0, 1.0);
-            return match next {
-                Ev::Linear { .. } => va + (v1 - va) * x as f32,
-                _ => {
-                    if va == 0.0 || va.signum() != v1.signum() {
-                        va
-                    } else {
-                        va * (v1 / va).powf(x as f32)
-                    }
-                }
-            };
+/// A quantum reads the timeline in chronological order. Resolve the chain of
+/// overlapping targets once on entry, then only when crossing another event.
+/// No allocations or recursion on the audio callback, even for long schedules.
+struct Automation<'a> {
+    remaining: &'a [Ev],
+    prev: Option<Ev>,
+    // Value at the start of a target curve, or the endpoint of a set/ramp.
+    anchor: f32,
+}
+
+impl<'a> Automation<'a> {
+    fn new(events: &'a [Ev], intrinsic: f32, t: f64) -> Self {
+        let end = events.partition_point(|e| e.time() <= t);
+        let start = events[..end].iter().rposition(|e| !matches!(e, Ev::Target { .. })).unwrap_or(0);
+        Self { remaining: &events[start..], prev: None, anchor: intrinsic }
+    }
+
+    fn target_at(&self, t: f64) -> f32 {
+        if let Some(Ev::Target { t: ts, v, tau }) = self.prev {
+            if tau <= 0.0 { v } else { v + (self.anchor - v) * (-(t - ts) / tau).exp() as f32 }
+        } else {
+            self.anchor
         }
     }
-    match prev {
-        None => intrinsic,
-        Some((j, e)) => match e {
-            Ev::Set { v, .. } | Ev::Linear { v, .. } | Ev::Exp { v, .. } => v,
-            Ev::Target { t: ts, v: target, tau } => {
-                let start = param_value(&evs[..j], intrinsic, ts);
-                if tau <= 0.0 {
-                    target
-                } else {
-                    target + (start - target) * (-(t - ts) / tau).exp() as f32
-                }
+
+    fn sample(&mut self, t: f64) -> f32 {
+        while let Some(&event) = self.remaining.first() {
+            if event.time() > t {
+                break;
             }
-        },
+            self.anchor = match event {
+                Ev::Target { t: ts, .. } => self.target_at(ts),
+                Ev::Set { v, .. } | Ev::Linear { v, .. } | Ev::Exp { v, .. } => v,
+            };
+            self.prev = Some(event);
+            self.remaining = &self.remaining[1..];
+        }
+        let Some(&next) = self.remaining.first() else { return self.target_at(t) };
+        let (t1, v1, scheduled) = match next {
+            Ev::Linear { t, v, t0 } | Ev::Exp { t, v, t0 } => (t, v, t0),
+            _ => return self.target_at(t),
+        };
+        // A ramp following a target starts at that target's original anchor.
+        let ta = self.prev.map_or(scheduled.min(t1), |e| e.time());
+        if t1 <= ta {
+            return v1;
+        }
+        let x = ((t - ta) / (t1 - ta)).clamp(0.0, 1.0) as f32;
+        let va = self.anchor;
+        if matches!(next, Ev::Linear { .. }) {
+            va + (v1 - va) * x
+        } else if va == 0.0 || va.signum() != v1.signum() {
+            va
+        } else {
+            va * (v1 / va).powf(x)
+        }
     }
 }
 
-/// The value an event leaves behind (for a ramp that follows it).
-fn end_value(evs: &[Ev], intrinsic: f32) -> f32 {
-    let last = evs[evs.len() - 1];
-    match last {
-        Ev::Set { v, .. } | Ev::Linear { v, .. } | Ev::Exp { v, .. } => v,
-        // A ramp after setTarget starts from where the target curve began.
-        Ev::Target { t, .. } => param_value(&evs[..evs.len() - 1], intrinsic, t),
-    }
+/// Value of an automation timeline at time `t` (Web Audio §1.6.3). `evs` is sorted by time.
+pub fn param_value(evs: &[Ev], intrinsic: f32, t: f64) -> f32 {
+    Automation::new(evs, intrinsic, t).sample(t)
 }
 
 struct Param {
@@ -794,13 +804,15 @@ fn param_block(nodes: &HashMap<u32, Node>, stamp: u64, p: &Param, t0: f64, dt: f
     if p.events.is_empty() {
         out.fill(p.intrinsic);
     } else {
-        let i = p.events.partition_point(|e| e.time() <= t0);
-        if i == p.events.len() && !matches!(p.events[i - 1], Ev::Target { .. }) {
-            out.fill(param_value(&p.events, p.intrinsic, t0));
+        let mut curve = Automation::new(&p.events, p.intrinsic, t0);
+        let first = curve.sample(t0);
+        if curve.remaining.is_empty() && !matches!(curve.prev, Some(Ev::Target { .. })) {
+            out.fill(first);
         } else {
             constant = false;
-            for (k, o) in out.iter_mut().enumerate() {
-                *o = param_value(&p.events, p.intrinsic, t0 + k as f64 * dt);
+            out[0] = first;
+            for (k, o) in out.iter_mut().enumerate().skip(1) {
+                *o = curve.sample(t0 + k as f64 * dt);
             }
         }
     }
@@ -1182,6 +1194,24 @@ pub fn reset() {
     METERS.with(|m| m.borrow_mut().clear());
     submit(Cmd::Reset);
     ENDED.lock().unwrap().clear();
+}
+
+/// Suspend only playing contexts when Android loses the app Surface. Do not
+/// accidentally resume a game that had already paused itself.
+#[cfg(target_os = "android")]
+pub fn suspend_for_background() -> Vec<u32> {
+    let ids: Vec<_> = CTXS.with(|m| m.borrow().iter().filter_map(|(&id, ctx)| ctx.running().then_some(id)).collect());
+    for &id in &ids {
+        suspend(id);
+    }
+    ids
+}
+
+#[cfg(target_os = "android")]
+pub fn resume_from_background(ids: &[u32]) {
+    for &id in ids {
+        resume(id);
+    }
 }
 
 /// Sources that ended (for `onended`), handed over by the render thread.
@@ -1622,7 +1652,11 @@ mod output {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "android")]
+#[path = "android.rs"]
+mod output;
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 mod output {
     pub fn default_rate() -> Option<f64> {
         None

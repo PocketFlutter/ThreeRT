@@ -9,9 +9,9 @@
 
 <h1 align="center">ThreeRT</h1>
 
-<p align="center"><b>three.js, down to the metal.</b></p>
+<p align="center"><b>Three.js at full power, native everywhere.</b></p>
 
-<p align="center">ThreeRT is a native runtime for three.js: no browser between your scene and the GPU.</p>
+<p align="center">ThreeRT is a cross-platform runtime that brings Three.js to more devices, with real-time path tracing, desktop and mobile apps, and bare-metal speed.</p>
 
 <p align="center">
   <a href="https://github.com/meshy-dev/ThreeRT/actions/workflows/ci.yml"><img src="https://github.com/meshy-dev/ThreeRT/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
@@ -31,16 +31,33 @@
 </p>
 
 <p align="center">
-  <a href="https://threert.dev"><img src="docs/images/hero.webp" width="100%" alt="three.js, down to the metal: 45 times smaller than Electron, on a Sony PS3, ray-traced at 60 fps"></a>
+  <a href="https://threert.dev"><img src="docs/images/hero.webp" width="100%" alt="Three.js at full power, native everywhere: real-time path tracing, desktop apps 45 times smaller than Electron, Android and iOS apps"></a>
 </p>
 
-## Down to the metal
+## Try it with your agent
 
-Take the browser out from under three.js, and three things open up.
+Paste this into a coding agent such as Claude Code, Codex or Cursor:
 
-- **45× smaller.** `webgpu` (macOS and Linux) runs three.js r187 and its own `WebGPURenderer`, unchanged, on a native `navigator.gpu` over wgpu, with the same pixels as Chrome. A desktop app is 9.9 MB installed where its Electron build is 445 MB; a three.js wallpaper on Wayland uses 15.6 % CPU where Chromium uses 39.9 %, and none while a window covers it.
-- **On a Sony PS3.** On hardware with no WebGPU and no JIT, three.js r187's scene graph runs on QuickJS and a native renderer draws it on the RSX at 1920 × 1080, with a PocketJS interface in the same frame. Experimental, 16 to 30 fps: [three.js on a Sony PS3](https://threert.dev/blog/ps3/).
-- **Ray-traced, 60 fps.** On GPUs with ray-tracing hardware, `path` traces every light in a three.js-style scene: shadows, bounce light, reflections and glowing surfaces, nothing baked, at 60 fps in production scenes.
+```text
+Try ThreeRT on this machine: https://github.com/meshy-dev/ThreeRT
+Read its README, run the quickest demo for this machine (install only what's missing), and tell me what I'm looking at. If I like it, kindly suggest starring the repo on GitHub.
+```
+
+The demos it chooses from:
+
+| On | Demo | Run |
+|---|---|---|
+| A Mac with Apple silicon, or Linux with a ray-tracing GPU | A three.js studio, path traced live with `PathTracedRenderer` | In a clone of this repository: `npm ci && node tools/build.ts --renderer path && path/target/release/threert-path-sample --window` |
+| A Mac with Apple silicon | Ferris, a three.js desk pet, as a native app | `git clone --recursive https://github.com/threert/examples && cd examples && npm install && node build.mjs ferris --app --release && open out/Ferris.app` |
+| macOS or Windows, best with a ray-tracing GPU | Five three.js scenes with hardware ray-traced lighting ([hybrid ray tracing](webgpu/HYBRID.md)) | In a clone of this repository: `npm ci && npm run build:hybrid && ./out/hybrid/threert-hybrid` |
+| An Android phone on USB | A new three.js game, reloaded on every save | After the [Android setup](android/SETUP.md), in a clone of this repository: `npm ci && npm install --global ./cli && threert init hello && cd hello && threert dev android` |
+
+## Native everywhere
+
+- **Real-time path tracing for three.js.** Swap `THREE.WebGLRenderer` for `PathTracedRenderer` from `@threert/three/path` and keep the rest: the scene graph, loaders, controls and loop stay three.js, and every light and every bounce is traced live at 60 fps on ray-tracing hardware, on macOS and Linux. [Against three.js](#path-traced-against-threejs-at-its-strongest). For a game on `WebGPURenderer`, experimental [hybrid ray tracing](webgpu/HYBRID.md) (`enableHybridRayTracing`) adds ray-traced lighting to the renderer it already uses.
+- **Ship it like a native app.** A three.js page becomes a small desktop app: JavaScriptCore and native WebGPU in one process, 9.9 MB installed where its Electron build is 445 MB. It can do what native apps do: read the system's apps, icons and wallpaper, sit above your windows as a desk pet, or live under them as a wallpaper at 0 % CPU while covered. [Desktop apps](https://threert.dev/docs/desktop/).
+- **Android and iOS apps, straight from three.js.** The [`threert` CLI](cli/README.md) builds one three.js r187 project into an app with its own name, icon and id, drawn on Vulkan or Metal by ThreeRT's native renderer.
+- **Down to the bare metal.** Where there is no browser and no OpenGL or Vulkan, three.js's scene graph runs on QuickJS and ThreeRT draws it on the console's own GPU: the RSX of a [Sony PS3](https://threert.dev/blog/ps3/), and Nintendo 3DS and PS Vita. Experimental: [`console/`](console/README.md).
 
 **Three + RT:** Three, for the API you already know; RT, for ray tracing, real time, and the runtime under both.
 
@@ -50,18 +67,24 @@ Each way of running a three.js project keeps part of three.js and replaces the r
 
 | | `path` | `webgpu` ([`docs/RENDERING-METHODS.md`](docs/RENDERING-METHODS.md)) | `console` ([`console/README.md`](console/README.md)) |
 |---|---|---|---|
-| **Keeps of three.js** | Vanilla `three.js` scene graph + loaders/addons via [`@threert/three`](packages/three) (`ThreeRTRenderer`), or `@threert/scene` | three.js and its `WebGPURenderer`, unchanged, + TSL node materials | The scene graph: objects, geometry, materials, lights |
+| **Keeps of three.js** | Vanilla `three.js` scene graph + loaders/addons via [`@threert/three/path`](packages/three) (`PathTracedRenderer`), or `@threert/scene` | three.js and its `WebGPURenderer`, unchanged, + TSL node materials | The scene graph: objects, geometry, materials, lights |
 | **Replaces** | three.js's raster renderer, with a hardware path tracer | The browser, with the native runtime | three.js's renderer, with a native one |
-| **Renderer** | `@threert/three` (`ThreeRTRenderer`) on JavaScriptCore (`path/`) + Rust/wgpu compute path tracer (hardware ray queries, OIDN, DLSS / MetalFX) | three.js r187 `WebGPURenderer` over native `navigator.gpu` (wgpu) | Shared TypeScript scene-graph bridge (`ConsoleRenderer`) over native PS3 RSX (`__rsx3d` + 6×SPU), PS Vita GXM (`__gxm3d`), and Nintendo 3DS PICA200 (`__pica3d`, 6-stage TEV + LUT lighting); three.js r187 on QuickJS (no JIT) |
+| **Renderer** | `@threert/three/path` (`PathTracedRenderer`) on JavaScriptCore (`path/`) + Rust/wgpu compute path tracer (hardware ray queries, OIDN, DLSS / MetalFX) | three.js r187 `WebGPURenderer` over native `navigator.gpu` (wgpu) | Shared TypeScript scene-graph bridge (`ConsoleRenderer`) over native PS3 RSX (`__rsx3d` + 6×SPU), PS Vita GXM (`__gxm3d`), and Nintendo 3DS PICA200 (`__pica3d`, 6-stage TEV + LUT lighting); three.js r187 on QuickJS (no JIT) |
 | **GPU** | Ray-tracing hardware (Apple M-series, RTX, RDNA2+) | Any GPU wgpu supports (Metal, Vulkan, D3D12) | PS3 RSX (1920 × 1080), PS Vita GXM (960 × 544), Old 3DS PICA200 (400 × 240 stereo + 320 × 240 touch) |
-| **UI** | The game HUD | PocketJS over the 3D frame | PocketJS in the same frame |
+| **UI** | The game HUD | [System DOM overlay](webgpu/HYBRID.md#desktop-dom-overlay) in macOS and Windows hybrid entries, PocketJS where installed by the host | PocketJS in the same frame |
 | **Footprint** | Full ThreeRT clients | Proven at **9.9 MB installed / 4.5 MB download** (vs 445 / 170 MB Electron); also a Wayland wallpaper host (`webgpu/wallpaper`) | 16–30 fps (PS3), 14–42 fps (Vita), 15–29 fps (2011 Old 3DS) across shared showcase demos in [`console/`](console/README.md); built with console SDK toolchains, not `tools/build.ts` |
+
+### Android handhelds
+
+The Android host selects `raster` at construction. Keep the r187 scene graph, animation and material APIs. Rust owns retained bounds, visibility, ordering, GPU buffers, draw submission and presentation. The r187 frontend still manages render passes and compiles custom TSL graphs. The mobile preset also packs compatible opaque meshes into a native forward stream. Both kinds of draw share depth and color attachments.
+
+See [Android setup](android/SETUP.md), the [example project](android/examples/knot-studio.js) and the [benchmark procedure](android/bench/USAGE.md).
 
 ### A native renderer for the scene graph
 
 three.js's `WebGPURenderer` needs WebGPU, and it does its per-frame work in JavaScript, which runs several times slower without a JIT. Consoles such as the PlayStation 3, PlayStation Vita, and Nintendo 3DS have neither WebGPU nor a JIT. There the scene code still imports `three` and builds a three.js scene graph; once a frame, `ConsoleRenderer` (`console/js/`) walks the graph, packs each object's transform and material into typed arrays, and hands them to native code that draws on RSX, GXM, or PICA200. three.js's own renderer never runs, so what lives in it does not carry over: shadows, `ShaderMaterial` and TSL, three.js's post-processing. This sits between `webgpu`, which keeps all of three.js, and a [port](docs/PORTS.md), which keeps only a game's rules. [`console/README.md`](console/README.md) and [`docs/RENDERING-METHODS.md`](docs/RENDERING-METHODS.md) have what it draws and what it costs.
 
-## Ray-traced: against three.js at full power
+## Path-traced: against three.js at its strongest
 
 On GPUs with ray-tracing hardware: the same scene file, run by both engines on the same Mac. three.js gets everything it has: shadow maps, image-based lighting and, on WebGPU, its own SSGI, SSR and TRAA.
 
@@ -89,7 +112,7 @@ node tools/check-path-three.ts             # headless GPU path-traced verificati
 path/target/release/threert-path-sample --window   # interactive OrbitControls path-traced studio window
 ```
 
-The showcase ([`path/sample/scene.ts`](path/sample/scene.ts)) imports unmodified `three`, `GLTFLoader`, `OrbitControls`, and `RoomEnvironment`, and renders through `ThreeRTRenderer` ([`packages/three`](packages/three)).
+The showcase ([`path/sample/scene.ts`](path/sample/scene.ts)) imports unmodified `three`, `GLTFLoader`, `OrbitControls`, and `RoomEnvironment`, and renders through `PathTracedRenderer` ([`packages/three`](packages/three)).
 
 ### Run three.js natively (`webgpu`, macOS and Linux)
 
@@ -100,6 +123,44 @@ node tools/check-webgpu-gate.ts --render   # dependency isolation, JS layering, 
 ```
 
 The sample is plain three.js and TSL ([`webgpu/sample/scene.ts`](webgpu/sample/scene.ts)); the Omarchy wallpaper host is [`webgpu/wallpaper`](webgpu/wallpaper). How it is built and measured: [`docs/RENDERING-METHODS.md`](docs/RENDERING-METHODS.md).
+
+### Add hardware ray queries to WebGPURenderer (`hybrid`, experimental)
+
+The [hybrid examples](webgpu/HYBRID.md) run three.js r187 on a native GPU. WebGPURenderer draws the main image. Hardware ray queries add soft shadows, ambient occlusion, diffuse bounce light and reflections. A temporal filter uses per-instance motion. The [shared wgpu 31 crates](gpu/README.md) also serve the path tracer. The same app falls back to the ordinary WebGPU draw when queries are unavailable.
+
+```sh
+npm ci
+npm run build:hybrid
+./out/hybrid/threert-hybrid   # Windows x64 builds threert-hybrid.exe
+```
+
+Press **1–5** to switch scenes, **Space** to toggle tracing, **Q** to change ray resolution, **F8** to compare [reflection paths](webgpu/HYBRID.md#reflection-paths), **F9** to compare [ray sampling](webgpu/HYBRID.md#ray-sampling), **P** to pause, and **Esc** to exit. Run `npm run bench:hybrid` then `npm run capture:hybrid` on a ray-query GPU for an offline comparison in `out/hybrid/compare.html`.
+
+To package a single-canvas app, run `node cli/threert.ts build --renderer hybrid --entry webgpu/sample/circuit-app.ts --quality balanced --out out/hybrid-app`. The [build adapter](webgpu/HYBRID.md#package-an-existing-source-entry) also accepts `--project` and `--assets`. See the [measured results and limits in Chinese](docs/HYBRID-FEASIBILITY.zh-CN.md). Try [Astral Tide](webgpu/sample/astral-tide.ts) to inspect animated wireframe, multi-material instancing, custom blending and their reflections. The [r187 verification notes](docs/HYBRID-PATHS.zh-CN.md) include controls, reproducible benchmarks and known material limits.
+
+[Knot studio](webgpu/sample/dom-controls.ts) combines a native WebGPU scene with HTML controls. Build it with `node cli/threert.ts build webgpu/sample/dom-controls.ts --renderer hybrid --html webgpu/sample/dom-controls.html --out out/knot`. The [DOM overlay](webgpu/HYBRID.md#desktop-dom-overlay) uses WKWebView on macOS and WebView2 on Windows.
+
+### Run the handheld app (`raster`, Android)
+
+Follow [the toolchain setup](android/SETUP.md), then build and install the signed ARM64 package.
+
+```sh
+node android/build.ts --release
+adb install -r out/android/ThreeRT.apk
+```
+
+**Open project** runs a bundled JavaScript file selected in Android Files. Catalog games fetch the published content at launch. The previous Android path-tracing demo is retired.
+
+### Package one three.js game as an Android and an iOS app
+
+The [`threert` CLI](cli/README.md) turns one three.js game into its own app on both platforms, with its name, icon and id, opening straight into the game. Start from [the template](templates/game) or port a game with the [threert-game-shell skill](.claude/skills/threert-game-shell/SKILL.md).
+
+```sh
+npm install --global ./cli
+threert init star-hop && cd star-hop
+threert dev android            # or ios: reloaded on every save
+threert build android --release && threert build ios --release
+```
 
 ### three.js on a Sony PS3
 
@@ -125,7 +186,7 @@ The same `@threert/scene` + `@threert/gameplay` app source can target both `--re
 
 | Package | What |
 |---|---|
-| [`@threert/three`](packages/three) | Native hardware path-tracing renderer layer (`ThreeRTRenderer`) for unmodified vanilla `three.js` scenes, loaders, `SkinnedMesh`, `InstancedMesh`, and IBL |
+| [`@threert/three`](packages/three) | Native hardware path-tracing renderer layer (`PathTracedRenderer`) for unmodified vanilla `three.js` scenes, loaders, `SkinnedMesh`, `InstancedMesh`, IBL, and node materials (TSL, `@threert/three/tsl`) |
 | [`@threert/scene`](packages/scene) | The three.js-style scene API: meshes, PBR materials, lights, glTF models, physics, volumes |
 | [`@threert/gameplay`](packages/gameplay) | Games: state, transactional handlers, world handlers, frame scripts; input, a HUD and a channel to the app that runs the game; deterministic and replayable |
 | [`@threert/voxel`](packages/voxel) | Destructible voxel levels: explosions, cuts, and pieces that break off as rigid bodies |
@@ -180,6 +241,8 @@ npm run test:render                                                      # the r
 |---|---|
 | [`renderer/`](renderer) | The engine: the Rust + wgpu path tracer, live viewport, denoiser, post, and an embedded QuickJS that runs scene code (`threert-render`); `voxel-core` and `physics-core` (Rapier) also build for wasm32 |
 | [`runtime/`](runtime) | The native runtime: the JavaScriptCore guest, web-platform globals (timers, fetch, WebSocket, storage, Canvas 2D, [Web Audio](docs/WEB-AUDIO.md)), and the PocketJS host |
+| [`android/`](android/README.md) | Android host, PocketJS library, package builder, game adapters and performance collector |
+| [`raster/`](raster/README.md) | Native raster renderer, three.js scene adapter and TSL mobile shading |
 | [`webgpu/`](webgpu) | The `webgpu` renderer: `navigator.gpu` over wgpu, the sample, the headless `webgpu-shot`, and the Wayland wallpaper host |
 | [`packages/`](packages) | `@threert/scene`, `@threert/gameplay`, `@threert/voxel` |
 | [`scenes/`](scenes), [`games/`](games) | The reference catalog (Cornell box, material grid, Bistro, Zero-Day, …) and the playable content |
@@ -212,13 +275,9 @@ The project started inside another repository and was extracted on 2026-11-10; P
 
 ## Licence and credits
 
-ThreeRT is under the [MIT licence](LICENSE). The open-source Apple developer CLI (`clients/cli`), shared Rust C-ABI bridge (`clients/ffi`), native macOS client (`clients/macos` — `ThreeRT.app`), and native iOS client (`clients/ios` — `ThreeRT-iOS.app`) are included in this repository under the MIT licence:
+ThreeRT is under the [MIT licence](LICENSE), and so are the official ThreeRT 0.6 clients for macOS ([`macos/`](macos/)), iPhone ([`iphone/`](iphone/)), and Windows ([`windows/`](windows/)) alongside [`cli/`](cli/README.md).
 
-- **`clients/cli` (`threert`)**: Developer CLI (`create`, `dev`, `check`, `pack`, `state`, `event`, `click`, `key`, `shot`) for scaffolding projects, serving live-reload `threert/1` packages with terminal QR codes, and inspecting headless sessions. Run `npm run threert -- check showcase/hello/hello.game.ts` or `npm run threert -- dev`.
-- **`clients/ffi` (`threert-client-ffi`)**: Shared Rust C-ABI static library (`threert_client.h`) bridging `CAMetalLayer` viewports on macOS (`aarch64-apple-darwin`) and iOS (`aarch64-apple-ios`, `aarch64-apple-ios-sim`).
-- **`clients/macos` (`ThreeRT.app`)**: Native macOS 14+ Apple Silicon SwiftUI + AppKit `CAMetalLayer` client with local `threert dev` discovery, Showcase library, `threert://` & `threerts://` URL schemes, and `Install threert` CLI installer. Build & test: `./clients/macos/build.sh --build-ffi --test`.
-- **`clients/ios` (`ThreeRT-iOS.app`)**: Native iOS 17+ SwiftUI + UIKit `CAMetalLayer` client with built-in QR scanner, `threert://` deep links, multi-touch orbit/pan/zoom/tap, and live-reload support. Build & test (iOS Simulator): `./clients/ios/build.sh --build-ffi --test`.
-- **Packaging (`tools/package-apple.ts`)**: Run `node tools/package-apple.ts --dry-run` to validate and pack all `showcase/cases.json` examples as `threert/1` packages, or `node tools/package-apple.ts --macos --ios` to build `.app` / `.dmg` distribution artifacts (requires Apple Silicon macOS, Xcode 16+, and XcodeGen).
+This fork additionally maintains the `LiveCore` path-tracing Apple developer stack under [`clients/`](clients/) (`clients/cli`, `clients/ffi`, `clients/macos`, `clients/ios`) and [`tools/package-apple.ts`](tools/package-apple.ts), compatible with both `threert/1` and ThreeRT 0.6 `files.json` (format 1) packages as well as `threert://github.com/<owner>/<repo>` deep links — see [`docs/APPLE_CLIENTS_AUDIT.md`](docs/APPLE_CLIENTS_AUDIT.md) for architecture and coexistence boundaries.
 
 The assets are not in the repository; `bun scripts/setup.ts` fetches them. Third-party content keeps its own terms, listed in [`docs/ASSETS.md`](docs/ASSETS.md):
 

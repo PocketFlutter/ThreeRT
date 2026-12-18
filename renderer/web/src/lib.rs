@@ -101,6 +101,24 @@ pub fn preload_model(_uri: &str, _node_sets: Option<String>) -> bool {
     false
 }
 
+/// `modelInfo`, `modelClip`, `modelPose`: of a model file the page handed over (`provide`).
+#[wasm_bindgen(js_name = modelInfo)]
+pub fn model_info(uri: &str) -> Result<String, JsValue> {
+    api::model_info(Path::new(""), uri).map_err(thrown)
+}
+
+#[wasm_bindgen(js_name = modelClip)]
+pub fn model_clip(uri: &str, clip: &str) -> Result<String, JsValue> {
+    api::model_clip(Path::new(""), uri, clip).map_err(thrown)
+}
+
+/// (`d`: JSON, `null` for the pose the file has.)
+#[wasm_bindgen(js_name = modelPose)]
+pub fn model_pose(uri: &str, d: &str) -> Result<Vec<f32>, JsValue> {
+    let d = desc("modelPose", d)?;
+    api::model_pose(Path::new(""), uri, Some(&d).filter(|d| !d.is_null())).map_err(thrown)
+}
+
 #[wasm_bindgen(js_name = physicsPoses)]
 pub fn physics_poses() -> Vec<f32> {
     engine(|e| api::physics_poses(&e.physics).to_vec())
@@ -199,6 +217,11 @@ pub fn particle_program(name: &str, emit: String, update: String, helpers: Strin
 #[wasm_bindgen(js_name = particlesSpawn)]
 pub fn particles_spawn(id: u32, data: &[f32]) -> Result<(), JsValue> {
     engine(|e| e.world.spawn_particles(id, data)).map_err(failed)
+}
+
+#[wasm_bindgen(js_name = particleData)]
+pub fn particle_data(id: u32, rows: u32, data: &[f32]) -> Result<(), JsValue> {
+    engine(|e| e.world.set_particle_data(id, rows, data)).map_err(failed)
 }
 
 #[wasm_bindgen(js_name = gridProgram)]
@@ -403,7 +426,7 @@ pub async fn start(canvas: web_sys::HtmlCanvasElement, width: u32, height: u32, 
     let surface = g.instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).map_err(failed)?;
     let caps = surface.get_capabilities(&g.adapter);
     // The view's output is sRGB-encoded bytes already: shown through a format that does not encode again.
-    let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).ok_or_else(|| failed("the canvas has no format"))?;
+    let format = caps.formats.iter().copied().find(|f| !f.has_srgb_suffix()).ok_or_else(|| failed("the canvas has no format"))?;
     let (sw, sh) = (canvas.width().max(1), canvas.height().max(1));
     surface.configure(
         &g.device,

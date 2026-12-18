@@ -13,7 +13,7 @@
 <meta property="og:image" content="https://threert.dev/brand/card.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="ThreeRT: three.js, down to the metal.">
+<meta property="og:image:alt" content="ThreeRT: Three.js at full power, native everywhere.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@ThreeRT3D">
 <link rel="icon" href="../brand/favicon.svg" type="image/svg+xml">
@@ -86,9 +86,9 @@
           <div><h2>ThreeRT for macOS</h2><span class="req">macOS&nbsp;14 or&nbsp;later · Apple&nbsp;silicon</span></div>
         </div>
         <ul class="ticks">
-          <li>Open packaged scenes and local dev servers, traced on your Mac</li>
+          <li>Play the Meshy Land games and open three.js projects from GitHub, like <a href="https://edinburgh.threert.app/">EdinburghRT</a></li>
           <li>Hardware ray tracing on M3 and later</li>
-          <li>Includes the <code>threert</code> command line; updates itself</li>
+          <li>Keyboard, mouse and controllers; updates itself</li>
         </ul>
         <div class="act" id="macAct">
           <p class="fine">Looking for the build on this host…</p>
@@ -102,9 +102,9 @@
           <div><h2>ThreeRT for Windows</h2><span class="req">Windows&nbsp;10&nbsp;(2004)+ or&nbsp;11 · x64 · DirectX&nbsp;12</span></div>
         </div>
         <ul class="ticks">
-          <li>Open packaged apps and local dev servers in a native Windows client</li>
-          <li>For GPUs with DirectX 12 ray queries</li>
-          <li>Includes the <code>threert</code> command line; installs for your account</li>
+          <li>Play the Meshy Land games and open three.js projects from GitHub, like <a href="https://edinburgh.threert.app/">EdinburghRT</a></li>
+          <li>Hardware ray tracing on GPUs with DirectX 12 ray queries</li>
+          <li>Keyboard, mouse and controllers; installs for your account</li>
         </ul>
         <div class="act" id="windowsAct">
           <p class="fine">Looking for the build on this host…</p>
@@ -118,9 +118,9 @@
           <div class="qr" id="iosQr" hidden></div>
         </div>
         <ul class="ticks">
-          <li>Scan a game’s QR code and it opens</li>
+          <li>Play the Meshy Land games and open three.js projects from GitHub, like <a href="https://edinburgh.threert.app/">EdinburghRT</a></li>
           <li>Hardware ray tracing on iPhone 15 Pro and later</li>
-          <li>Reloads on every save of your project</li>
+          <li>Touch controls, or a game controller</li>
         </ul>
         <div class="act" id="iosAct">
           <p class="fine">Looking for the build on this host…</p>
@@ -145,12 +145,12 @@
       <div class="card" id="android">
         <div class="top">
           <div class="glyph" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><rect x="2.5" y="7.5" width="21" height="11" rx="2.4"/><circle cx="5.6" cy="13" r="0.5"/><path d="M20.4 11v4"/></svg></div>
-          <div><h2>ThreeRT for Android</h2><span class="req">Android&nbsp;10 or&nbsp;later · arm64 · Vulkan&nbsp;ray&nbsp;queries</span></div>
+          <div><h2>ThreeRT for Android (legacy)</h2><span class="req">Android&nbsp;10 or&nbsp;later · arm64 · Vulkan&nbsp;ray&nbsp;queries</span></div>
           <div class="qr" id="androidQr" hidden></div>
         </div>
         <ul class="ticks">
           <li>Open packaged apps and local dev servers with a controller or touch</li>
-          <li>For flagship chips with hardware ray tracing</li>
+          <li>Final release of the retired path-tracing client</li>
           <li>Verified on a Snapdragon 8 Gen 2 handheld</li>
         </ul>
         <div class="act" id="androidAct">
@@ -164,36 +164,32 @@
 <section class="sec how">
   <div class="wrap">
     <div class="sec-top">
-      <h2 class="h-2">Scan, and it runs.</h2>
-      <p class="lede">The client is a runtime, not one game. Like Expo Go for an app, it loads whatever project you point it at, and it loads it again every time you save.</p>
+      <h2 class="h-2">Publish it, and it opens.</h2>
+      <p class="lede">The client is a runtime, not one game. A three.js project on GitHub with a <code>threert.json</code> opens in it from one link, ray traced where the hardware can.</p>
     </div>
     <ol class="steps">
-      <li><h3>Run <code>threert dev</code></h3><p>It bundles your game on every save, serves it on your network and prints a QR code.</p></li>
-      <li><h3>Scan the code</h3><p>With ThreeRT on the iPhone. On the Mac that runs the dev server, ThreeRT for macOS opens the game by itself.</p></li>
-      <li><h3>Traced, and live</h3><p>The same code is path-traced on the device. Save a change and every connected client reloads. The game’s logs print in your terminal.</p></li>
+      <li><h3>Run <code>threert package</code></h3><p>It bundles your three.js project into one module, its page and its files, each listed with its SHA-256.</p></li>
+      <li><h3>Publish the folder</h3><p>On any <code>https</code> host. Point <code>package</code> in <code>threert.json</code> at it.</p></li>
+      <li><h3>Open the link</h3><p>On a Mac, a Windows PC or an iPhone. Publish a new package and players get it the next time they press Play.</p></li>
     </ol>
     <div class="term">
-      <pre class="code" aria-label="What threert dev prints"><span class="d">$</span> <b>threert dev</b>
-<span class="ok">✓</span> built <span class="d">3f2a9c1e · 412 KiB · 38 ms</span>
+      <pre class="code" aria-label="What threert package prints for EdinburghRT"><span class="d">~/EdinburghRT $</span> <b>threert package</b>
+.threert/package  <span class="d">·</span>  game.js 16 KiB  <span class="d">·</span>  34 files, 582.5 MiB
+Publish the folder at https://edinburgh.threert.app/threert/
 
-  <b>ThreeRT dev server</b> <span class="d">·</span> my-game
-  <span class="d">Local  </span> http://127.0.0.1:8790
-  <span class="d">iPhone </span> <span class="t">threert://192.168.1.23:8790</span> <span class="d">(scan with the ThreeRT app)</span>
-  <span class="d">Web    </span> http://192.168.1.23:8790/ <span class="d">(three.js, any browser)</span>
-
-  <span class="ok">✓</span> opened in ThreeRT for macOS
-  <span class="d">editing game.ts — every save rebuilds and reloads every client</span></pre>
+<span class="d"># then anyone with ThreeRT opens</span>
+<span class="t">threert://github.com/threert/EdinburghRT</span></pre>
       <div class="card scan">
-        <div class="qr" data-qr="threert://192.168.1.23:8790" data-label="An example of a dev server QR code"></div>
+        <div class="qr" data-qr="threert://github.com/threert/EdinburghRT" data-label="QR code that opens EdinburghRT in ThreeRT"></div>
         <div>
-          <h3>A link is all a game needs</h3>
-          <p>The code carries <code>threert://</code> and the dev server’s address. This one holds the example address from the terminal output; yours has your machine’s.</p>
+          <h3>A link is all a project needs</h3>
+          <p>The code carries <code>threert://</code> and the repository. Scan it with ThreeRT for iPhone, or open the link on a Mac or a Windows PC, to walk EdinburghRT. The rules are in <a href="https://github.com/meshy-dev/ThreeRT/blob/main/docs/PROJECTS.md">docs/PROJECTS.md</a>.</p>
         </div>
       </div>
     </div>
     <div class="any">
       <h3>No ray tracing? <span class="ray-text">Still the same game.</span></h3>
-      <p>A device the client cannot trace on, and every browser, opens the same game as three.js: the dev server and every packaged build serve that page next to the code, or you can build a standalone native WebGPU app directly from source.</p>
+      <p>A device without ray-tracing hardware draws the same project raster, and its browser version, like <a href="https://edinburgh.threert.app/play/">EdinburghRT’s</a>, runs the same three.js scene in any browser with WebGPU. You can also build a standalone native WebGPU app directly from source.</p>
     </div>
   </div>
 </section>
@@ -202,7 +198,7 @@
   <div class="wrap cols">
     <div>
       <a class="logo" href="../" aria-label="ThreeRT home"><img src="../brand/mark.svg" alt=""><span>Three<span class="rt">RT</span></span></a>
-      <p style="margin-top:14px">three.js, down to the metal.</p>
+      <p style="margin-top:14px">Three.js at full power, native everywhere.</p>
       <div class="site"><a href="../blog/">Blog</a><a href="../download/">Download</a><a href="../docs/">Docs</a><a class="star" href="https://github.com/meshy-dev/ThreeRT" rel="noopener" aria-label="Star ThreeRT on GitHub" title="Star ThreeRT on GitHub"><svg class="si" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .2a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.34c-2.23.48-2.7-1.07-2.7-1.07-.36-.93-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.33.66.07-.52.28-.87.5-1.07-1.77-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 8 .2Z"/></svg><span>Star</span><b data-stars hidden></b></a><a class="ic" href="https://discord.gg/n7vsVmAKCK" rel="noopener" aria-label="ThreeRT on Discord" title="Discord"><svg class="si" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg></a><a class="ic" href="https://x.com/ThreeRT3D" rel="noopener" aria-label="ThreeRT on X" title="X"><svg class="si" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.638 7.584H.474l8.6-9.83L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.486 3.24H4.298Z"/></svg></a></div>
       <p class="legal">A research project from <a href="https://meshy.ai/" rel="noopener">MeshyAI</a> · © 2026 MeshyAI · <a href="../privacy/">Privacy</a></p>
     </div>

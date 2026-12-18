@@ -1,4 +1,4 @@
-//! WebGPU (`navigator.gpu`) for the JavaScriptCore runtime, over wgpu 25 on Metal.
+//! WebGPU (`navigator.gpu`) for the JavaScriptCore runtime, over wgpu 31 on Metal and Vulkan.
 //!
 //! `runtime/webgpu.ts` defines the JS objects (`GPUDevice`, `GPUBuffer`, …); every native-backed
 //! object is an integer id into a per-page slab ([`res::Slab`]). The binding is shaped for
@@ -51,7 +51,7 @@
 //! own errors should use wgpu error scopes (they take precedence over the handler).
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -63,46 +63,92 @@ pub mod cmd;
 pub mod desc;
 pub mod fmt;
 pub mod gpu;
+#[cfg(feature = "ray-query")]
+pub mod ray;
+#[cfg(feature = "ray-query")]
+mod reconstruction;
 pub mod image;
 mod js;
+mod pipelines;
+#[cfg(feature = "native-raster")]
+#[doc(hidden)]
+pub mod raster;
 mod reclaim;
 pub mod res;
+pub mod timing;
+mod uploads;
 
 pub use gpu::{Gpu, GpuOptions};
+/// Other native bindings on this VM can reuse the same calibrated numeric
+/// decoder. Falls back to JavaScriptCore on a different value representation.
+pub use args::num as js_number;
 
 use canvas::{Blitter, Canvas, Target};
 use res::Slab;
 
 /// Create the process-wide instance/adapter/device/queue (idempotent).
-pub fn init(opts: &GpuOptions) -> Result<&'static Gpu, String> {
+pub fn init(opts: &GpuOptions) -> Result<gpu::Handle, String> {
     gpu::init(opts)
 }
 
-fn g() -> &'static Gpu {
+fn g() -> gpu::Handle {
     gpu::get().expect("webgpu::init() must be called first")
 }
-pub fn gpu() -> Option<&'static Gpu> {
+pub fn gpu() -> Option<gpu::Handle> {
     gpu::get()
 }
+#[cfg(not(target_os = "android"))]
 pub fn instance() -> &'static wgpu::Instance {
     &g().instance
 }
+#[cfg(not(target_os = "android"))]
 pub fn adapter() -> &'static wgpu::Adapter {
     &g().adapter
 }
+#[cfg(not(target_os = "android"))]
 pub fn device() -> &'static wgpu::Device {
     &g().device
 }
+#[cfg(not(target_os = "android"))]
 pub fn queue() -> &'static wgpu::Queue {
     &g().queue
 }
 
+// Android can lose the Vulkan device and start a fresh one on the next page.
+// Never hand out permanent references to a replaceable device.
+#[cfg(target_os = "android")]
+pub fn instance() -> wgpu::Instance { g().instance.clone() }
+#[cfg(target_os = "android")]
+pub fn adapter() -> wgpu::Adapter { g().adapter.clone() }
+#[cfg(target_os = "android")]
+pub fn device() -> wgpu::Device { g().device.clone() }
+#[cfg(target_os = "android")]
+pub fn queue() -> wgpu::Queue { g().queue.clone() }
+
 /// Define `__native.gpu` for a page (call after [`init`]; without a device, pages see
 /// `navigator.gpu.requestAdapter()` resolve to null).
 pub fn install(c: Ctx, native: Value) {
-    args::calibrate(c);
+    install_with_tuning(c, native, false);
+}
+
+/// Mobile tuning is per page so the host can benchmark against the same app
+/// with the original allocation and marshaling paths. Returns true only if
+/// fast number marshaling passed the live JSC representation checks.
+pub fn install_with_tuning(c: Ctx, native: Value, tuned: bool) -> bool {
+    let fast = args::calibrate(c, tuned || !cfg!(target_os = "android"));
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.tuned = tuned;
+        st.anisotropy_cap = if tuned { 2 } else { 16 };
+    });
     js::install(c, native);
     rt::on_reset(reset);
+    fast
+}
+
+pub fn set_anisotropy_cap(cap: u16) {
+    let clamped = cap.clamp(1, 16);
+    STATE.with(|s| s.borrow_mut().anisotropy_cap = clamped);
 }
 
 // ------------------------------------------------------------------------------------- state
@@ -115,6 +161,33 @@ pub(crate) struct Writes {
     /// mapped staging memory the batches are copied from, reused once the GPU is done with it
     /// (created on first use)
     pub belt: Option<wgpu::util::StagingBelt>,
+}
+
+impl Writes {
+    /// No GPU work can observe the intermediate contents of adjacent queue
+    /// writes to the same buffer. Preserve the order at every other boundary.
+    fn push(&mut self, id: u32, dst: u64, bytes: &[u8], tuned: bool) {
+        let start = self.staging.len();
+        let size = bytes.len() as u32;
+        debug_assert!(size > 0 && size % 4 == 0);
+        if tuned {
+            if let Some((_, offset, source, len)) = self.ops.last_mut().filter(|op| op.0 == id) {
+                if *offset == dst && *len == size {
+                    self.staging[*source as usize..].copy_from_slice(bytes);
+                    return;
+                }
+                if *offset + *len as u64 == dst {
+                    if let Some(total) = len.checked_add(size) {
+                        *len = total;
+                        self.staging.extend_from_slice(bytes);
+                        return;
+                    }
+                }
+            }
+        }
+        self.staging.extend_from_slice(bytes);
+        self.ops.push((id, dst, start as u32, size));
+    }
 }
 
 /// The belt's chunk size. A batch of writes larger than this gets a staging buffer of its own,
@@ -130,18 +203,66 @@ pub struct Stats {
     pub write_ns: u64,
     pub writes: u64,
     pub write_bytes: u64,
+    pub upload_ops: u64,
+    pub upload_bytes: u64,
     pub passes: u64,
     pub draws: u64,
     pub submits: u64,
+    /// Pipeline construction (including descriptor validation), measured on the CPU.
+    pub pipelines: u64,
+    pub pipeline_ns: u64,
+    /// Worker time is separate from the CPU time charged to a frame.
+    pub async_pipelines: u64,
+    pub async_pipeline_ns: u64,
+    #[cfg(feature = "ray-query")]
+    pub bridge: Option<BridgeStats>,
+    #[cfg(feature = "native-raster")]
+    pub raster: raster::Counters,
 }
 
+/// Optional CPU counters. Reading a JS typed array and performing the work
+/// it describes are distinct. In particular, don't charge command replay,
+/// acceleration structure encoding or deferred uploads to JS transfer.
+#[cfg(feature = "ray-query")]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct BridgeStats {
+    pub command_bytes: u64,
+    pub write_capture_ns: u64,
+    pub submit_bytes: u64,
+    pub submit_read_ns: u64,
+    pub submit_work_ns: u64,
+    pub ray_bytes: u64,
+    pub ray_section_bytes: u64,
+    pub ray_read_ns: u64,
+    pub ray_work_ns: u64,
+    pub ray_staging_ns: u64,
+}
+
+/// Start a fresh sample. Taking the stats also disables the extra timers.
+#[cfg(feature = "ray-query")]
+pub fn begin_bridge_profile() {
+    STATE.with(|s| {
+        s.borrow_mut().stats = Stats { bridge: Some(BridgeStats::default()), ..Stats::default() };
+    });
+}
+
+#[derive(Default)]
 pub(crate) struct State {
+    pub tuned: bool,
+    pub anisotropy_cap: u16,
+    pub command_words: Vec<u32>,
     pub slab: Slab,
     /// canvas contexts by id (index 0 unused)
     pub canvases: Vec<Option<Canvas>>,
     pub window_canvas: u32,
     pub writes: Writes,
+    pub history: uploads::History,
+    /// wgpu stages Queue writes until the next submit, including writeTexture.
+    pub pending_uploads: bool,
     pub stats: Stats,
+    pub pipeline_cache: Option<wgpu::PipelineCache>,
+    pub compiler: Option<pipelines::Compiler>,
+    pub timer: Option<timing::Timer>,
     /// the encoder a submit replays into (writes queued before it, then its command buffers)
     pub frame: Option<wgpu::CommandEncoder>,
     /// command buffers finished since the last flush, each replayed into its own encoder (an
@@ -152,6 +273,7 @@ pub(crate) struct State {
 /// Host-side window state (survives page navigations).
 pub(crate) struct Window {
     pub target: Option<Target>,
+    lazy: Option<LazyWindow>,
     pub drew: bool,
     pub blitter: Option<Blitter>,
 }
@@ -160,44 +282,59 @@ pub(crate) struct Window {
 // thread-local destructors at process exit. Pages drop their objects on reset; at exit the OS
 // reclaims the rest.
 thread_local! {
-    pub(crate) static STATE: ManuallyDrop<RefCell<State>> = ManuallyDrop::new(RefCell::new(State { slab: Slab::default(), canvases: vec![None], window_canvas: 0, writes: Writes::default(), stats: Stats::default(), frame: None, finished: Vec::new() }));
-    pub(crate) static WINDOW: ManuallyDrop<RefCell<Window>> = const { ManuallyDrop::new(RefCell::new(Window { target: None, drew: false, blitter: None })) };
+    pub(crate) static STATE: ManuallyDrop<RefCell<State>> = ManuallyDrop::new(RefCell::default());
+    pub(crate) static WINDOW: ManuallyDrop<RefCell<Window>> = const { ManuallyDrop::new(RefCell::new(Window { target: None, lazy: None, drew: false, blitter: None })) };
+    static EVENTS: RefCell<Arc<Mutex<Vec<Event>>>> = RefCell::default();
 }
 
 /// Completed async operations (token, status 0 ok / 1 failed, buffer id or 0), filled by wgpu
 /// callbacks on any thread.
-pub(crate) static EVENTS: Mutex<Vec<(f64, u32, u32)>> = Mutex::new(Vec::new());
+type Event = (f64, u32, u32);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn token() -> f64 {
     NEXT_TOKEN.fetch_add(1, Ordering::Relaxed) as f64
 }
 
-pub(crate) fn push_event(token: f64, status: u32, buffer: u32) {
-    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push((token, status, buffer));
+/// Capture the owning page, never the thread from which the driver calls
+/// back. A map can complete during a later page's poll, after IDs are reused.
+fn completion(token: f64, buffer: u32) -> impl FnOnce(u32) + Send + 'static {
+    let page = EVENTS.with_borrow(Arc::downgrade);
+    move |status| {
+        if let Some(events) = page.upgrade() {
+            events.lock().unwrap_or_else(|e| e.into_inner()).push((token, status, buffer));
+        }
+    }
 }
 
-fn reset() {
-    let dropped = STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        let canvases = std::mem::replace(&mut st.canvases, vec![None]);
-        st.window_canvas = 0;
-        st.writes.ops.clear();
-        st.writes.staging.clear();
-        if let Some(belt) = st.writes.belt.as_mut() {
-            // chunks written for encoders that are dropped here go back to the free list
+fn events<R>(f: impl FnOnce(&mut Vec<Event>) -> R) -> R {
+    EVENTS.with_borrow(|events| f(&mut events.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
+fn reset_page(reuse_upload_pool: bool) {
+    EVENTS.set(Arc::default());
+    let mut old = STATE.with(|s| s.take());
+    if reuse_upload_pool {
+        old.writes.ops.clear();
+        old.writes.staging.clear();
+        if let Some(belt) = old.writes.belt.as_mut() {
             belt.finish();
             belt.recall();
         }
-        st.frame = None;
-        st.finished.clear();
-        let slab = std::mem::take(&mut st.slab);
-        (canvases, slab)
-    });
-    drop(dropped);
+        STATE.with(|s| s.borrow_mut().writes = old.writes);
+    } else {
+        WINDOW.with(|w| w.borrow_mut().blitter = None);
+    }
+}
+
+fn reset() {
+    // An Android Activity owns its HandlerThread. It can shut down immediately
+    // after reset, so never leave a CPU allocation, mapped staging buffer or
+    // device-specific blitter behind in its ManuallyDrop thread-locals.
+    reset_page(!cfg!(target_os = "android") && !gpu::is_lost());
     gpu::reset_errors();
-    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    if let Some(g) = gpu::get() {
+    if let Some(g) = gpu::get().filter(|_| !gpu::is_lost()) {
+        g.save_pipeline_cache();
         let _ = g.device.poll(wgpu::PollType::Poll);
     }
 }
@@ -212,21 +349,26 @@ pub(crate) fn encode_writes(st: &mut State, g: &Gpu, enc: &mut wgpu::CommandEnco
     }
     let t0 = std::time::Instant::now();
     let need = w.staging.len() as u64; // a multiple of 4, as every write's size and offset
-    let (staging, base) = if need <= BELT_CHUNK {
-        let belt = w.belt.get_or_insert_with(|| wgpu::util::StagingBelt::new(BELT_CHUNK));
+    // Animated geometry can exceed one 64 KiB chunk. Reuse medium-sized
+    // allocations too, while keeping one-off asset uploads out of the pool.
+    let staging_limit = if st.tuned { 4 * BELT_CHUNK } else { BELT_CHUNK };
+    let (staging, base) = if need <= staging_limit {
+        let belt = w.belt.get_or_insert_with(|| wgpu::util::StagingBelt::new(g.device.clone(), BELT_CHUNK));
         let size = wgpu::BufferSize::new(need).expect("writes are not empty");
-        let slice = belt.allocate(size, wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap(), &g.device);
-        slice.get_mapped_range_mut().copy_from_slice(&w.staging);
+        let slice = belt.allocate(size, wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap());
+        slice.get_mapped_range_mut().expect("mapped staging allocation").copy_from_slice(&w.staging);
         (slice.buffer().clone(), slice.offset())
     } else {
         let buf = g.device.create_buffer(&wgpu::BufferDescriptor { label: Some("writeBuffer staging"), size: need, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
-        buf.slice(..).get_mapped_range_mut().copy_from_slice(&w.staging);
+        buf.slice(..).get_mapped_range_mut().expect("mapped staging allocation").copy_from_slice(&w.staging);
         buf.unmap();
         (buf, 0)
     };
     for &(id, dst, src, size) in &w.ops {
         if let Ok(b) = st.slab.buffer(id) {
             enc.copy_buffer_to_buffer(&staging, base + src as u64, &b.buf, dst, size as u64);
+            st.stats.upload_ops += 1;
+            st.stats.upload_bytes += size as u64;
         }
     }
     w.ops.clear();
@@ -243,17 +385,41 @@ pub(crate) fn frame_encoder<'a>(frame: &'a mut Option<wgpu::CommandEncoder>, g: 
 /// the end of a frame and before anything that must observe or follow that work in queue order
 /// (mapping, work-done, destroy, readback, `writeTexture`, image uploads).
 pub(crate) fn flush_writes_now(st: &mut State, g: &Gpu) {
+    flush(st, g, false);
+}
+
+/// Queue texture uploads already preserve their mutual order. Only earlier
+/// submitted command streams need to run first. This keeps a burst of mip
+/// uploads, plus independent buffer writes, in one GPU submission.
+pub(crate) fn before_texture_upload(st: &mut State, g: &Gpu) {
+    if st.frame.is_some() || !st.finished.is_empty() {
+        flush_writes_now(st, g);
+    }
+}
+
+fn flush(st: &mut State, g: &Gpu, end_frame: bool) {
+    if gpu::is_lost() { return; }
     if st.frame.is_none() && st.finished.is_empty() && st.writes.ops.len() <= 2 {
         // nothing deferred: a couple of writes go straight to the queue
         for &(id, dst, src, size) in &st.writes.ops {
             if let Ok(b) = st.slab.buffer(id) {
                 g.queue.write_buffer(&b.buf, dst, &st.writes.staging[src as usize..(src + size) as usize]);
+                st.pending_uploads = true;
+                st.stats.upload_ops += 1;
+                st.stats.upload_bytes += size as u64;
             }
         }
         st.writes.ops.clear();
         st.writes.staging.clear();
-        return;
+        if !st.pending_uploads && !(end_frame && st.timer.is_some()) {
+            return;
+        }
     }
+    // A frame-end stall can originate in the staging belt, the actual queue
+    // submission or the asynchronous readback. Keep the JS binding name
+    // intact for non-frame flushes triggered during a guest API call.
+    let trace = if end_frame { rt::call_trace() } else { None };
+    if let Some(f) = trace { f("finish"); }
     if !st.writes.ops.is_empty() {
         let mut enc = st.frame.take().unwrap_or_else(|| g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") }));
         encode_writes(st, g, &mut enc);
@@ -262,19 +428,37 @@ pub(crate) fn flush_writes_now(st: &mut State, g: &Gpu) {
     if let Some(enc) = st.frame.take() {
         st.finished.push(enc.finish());
     }
-    if !st.finished.is_empty() {
+    let has_commands = st.pending_uploads || !st.finished.is_empty();
+    let read_timer = st.timer.as_mut().is_some_and(|timer| timer.mark(g, &mut st.finished, end_frame, &st.stats));
+    if st.pending_uploads || !st.finished.is_empty() {
         let t0 = std::time::Instant::now();
         // the belt's chunks are unmapped for the GPU, and mapped again once it is done with them
         if let Some(b) = st.writes.belt.as_mut() {
             b.finish();
         }
-        g.queue.submit(std::mem::take(&mut st.finished));
+        if let Some(f) = trace { f("wgpu.submit"); }
+        if st.tuned {
+            g.queue.submit(st.finished.drain(..));
+        } else {
+            g.queue.submit(std::mem::take(&mut st.finished));
+        }
+        st.pending_uploads = false;
+        if gpu::is_lost() {
+            if let Some(f) = trace { f(""); }
+            return;
+        }
         if let Some(b) = st.writes.belt.as_mut() {
+            if let Some(f) = trace { f("belt.recall"); }
             b.recall();
         }
-        st.stats.submits += 1;
+        st.stats.submits += has_commands as u64;
         st.stats.submit_ns += t0.elapsed().as_nanos() as u64;
     }
+    if read_timer {
+        if let Some(f) = trace { f("timer.read"); }
+        st.timer.as_mut().unwrap().read_async(g);
+    }
+    if let Some(f) = trace { f(""); }
 }
 
 /// How submits reach the queue: `batch` (default) replays each submit into its own encoder
@@ -298,11 +482,77 @@ pub(crate) fn submit_mode() -> SubmitMode {
 
 // ------------------------------------------------------------------------------------- host API
 
+/// Optional driver cache for page pipelines. Only the host supplies a cache created
+/// on the shared device. It is removed automatically on page reset.
+pub fn set_pipeline_cache(cache: Option<wgpu::PipelineCache>) {
+    STATE.with(|s| s.borrow_mut().pipeline_cache = cache);
+}
+
+/// A surface-backed host can defer acquiring the swapchain image until the page actually
+/// asks for getCurrentTexture(). WebGPU still exposes the right format and dimensions while
+/// scripts are loading and between frames. An idle frame then retains no swapchain image.
+struct LazyWindow {
+    physical: (u32, u32),
+    logical: (f64, f64),
+    format: wgpu::TextureFormat,
+    attempted: bool,
+    acquire: Box<dyn Fn() -> Result<Option<wgpu::Texture>, String>>,
+}
+
+impl Window {
+    fn dimensions(&self) -> Option<(u32, u32, f64, f64)> {
+        self.target.as_ref().map(|t| (t.texture.width(), t.texture.height(), t.logical.0, t.logical.1))
+            .or_else(|| self.lazy.as_ref().map(|l| (l.physical.0, l.physical.1, l.logical.0, l.logical.1)))
+    }
+
+    fn format(&self) -> Option<wgpu::TextureFormat> {
+        self.target.as_ref().map(|t| t.texture.format()).or_else(|| self.lazy.as_ref().map(|l| l.format))
+    }
+
+    fn acquire(&mut self) -> Result<(), String> {
+        if self.target.is_none() && let Some(l) = &mut self.lazy && !l.attempted {
+            let next = (l.acquire)()?;
+            l.attempted = true;
+            self.target = next.map(|texture| Target { texture, logical: l.logical });
+        }
+        Ok(())
+    }
+}
+
+/// Install a surface for many frames. `acquire` runs on the JS thread at most once between
+/// `end_window_frame` calls. The host owns presentation. Clear before tearing down the surface.
+pub fn set_window_surface(
+    physical: (u32, u32),
+    logical: (f64, f64),
+    format: wgpu::TextureFormat,
+    acquire: impl Fn() -> Result<wgpu::Texture, String> + 'static,
+) {
+    set_optional_window_surface(physical, logical, format, move || acquire().map(Some));
+}
+
+/// Defer acquisition until the first real canvas draw. A transiently
+/// unavailable surface can return Ok(None) to keep the draw in the owned
+/// canvas. Bind the replacement image before ending that window frame.
+pub fn set_optional_window_surface(
+    physical: (u32, u32),
+    logical: (f64, f64),
+    format: wgpu::TextureFormat,
+    acquire: impl Fn() -> Result<Option<wgpu::Texture>, String> + 'static,
+) {
+    WINDOW.with(|w| {
+        let mut w = w.borrow_mut();
+        w.target = None;
+        w.lazy = Some(LazyWindow { physical, logical, format, attempted: false, acquire: Box::new(acquire) });
+        w.drew = false;
+    });
+}
+
 /// The texture the window canvas renders into this frame (call before running the page's frame).
 /// `logical_*` is the canvas's CSS size (`clientWidth/Height`, `getBoundingClientRect()`).
 pub fn set_window_target(texture: &wgpu::Texture, logical_width: f64, logical_height: f64) {
     WINDOW.with(|w| {
         let mut w = w.borrow_mut();
+        w.lazy = None;
         w.target = Some(Target { texture: texture.clone(), logical: (logical_width, logical_height) });
         w.drew = false;
     });
@@ -311,7 +561,11 @@ pub fn set_window_target(texture: &wgpu::Texture, logical_width: f64, logical_he
 /// Forget the window target (e.g. the window closed); the window canvas keeps rendering
 /// into its own texture.
 pub fn clear_window_target() {
-    WINDOW.with(|w| w.borrow_mut().target = None);
+    WINDOW.with(|w| {
+        let mut w = w.borrow_mut();
+        w.target = None;
+        w.lazy = None;
+    });
 }
 
 /// The result of a window frame.
@@ -333,7 +587,7 @@ pub fn end_window_frame() -> WindowFrame {
     let mut out = WindowFrame::default();
     STATE.with(|s| {
         let mut st = s.borrow_mut();
-        flush_writes_now(&mut st, g);
+        flush(&mut st, g.as_ref(), true);
         let wid = st.window_canvas;
         let State { canvases, slab, .. } = &mut *st;
         for (i, c) in canvases.iter_mut().enumerate() {
@@ -341,7 +595,7 @@ pub fn end_window_frame() -> WindowFrame {
             if i as u32 == wid {
                 out.drew = c.current != 0;
                 out.opaque = c.config.as_ref().is_some_and(|c| !c.premultiplied);
-                if out.drew && c.owned.as_ref().is_some_and(|o| o.0 == c.current) {
+                if out.drew && !gpu::is_lost() && c.owned.as_ref().is_some_and(|o| o.0 == c.current) {
                     WINDOW.with(|w| {
                         let mut w = w.borrow_mut();
                         let Window { target, blitter, .. } = &mut *w;
@@ -359,8 +613,21 @@ pub fn end_window_frame() -> WindowFrame {
         let mut w = w.borrow_mut();
         w.drew = out.drew;
         w.target = None;
+        if let Some(l) = &mut w.lazy { l.attempted = false; }
     });
     out
+}
+
+/// A page can draw once at startup, from an input event, or after a loader
+/// completes without scheduling another animation frame. Such draws use an
+/// owned canvas until the host binds the next target and ends the frame.
+pub fn pending_window_frame() -> bool {
+    STATE.with(|s| {
+        let st = s.borrow();
+        st.canvases.get(st.window_canvas as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|canvas| canvas.current != 0)
+    })
 }
 
 /// Physical size the page set on the window canvas (`canvas.width/height`), if it has one.
@@ -383,7 +650,7 @@ pub fn poll() {
 /// Block until the GPU finished all submitted work (headless pacing, measurements).
 pub fn wait_idle() {
     if let Some(g) = gpu::get() {
-        let _ = g.device.poll(wgpu::PollType::Wait);
+        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
     }
     reclaim::poll();
 }
@@ -406,6 +673,7 @@ impl Offscreen {
     /// `format`: normally `Bgra8Unorm` (what a Metal surface uses).
     pub fn new(width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
         let texture = device().create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("offscreen window"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -422,10 +690,9 @@ impl Offscreen {
     }
     /// RGBA8, rows top-down; alpha forced to 255 when `opaque`.
     pub fn read_rgba(&self, opaque: bool) -> Result<Vec<u8>, String> {
-        if let Some(g) = gpu::get() {
-            STATE.with(|s| flush_writes_now(&mut s.borrow_mut(), g));
-        }
-        image::read_rgba(device(), queue(), &self.texture, opaque, !opaque).map(|(_, _, px)| px)
+        let gpu = g();
+        STATE.with(|s| flush_writes_now(&mut s.borrow_mut(), gpu.as_ref()));
+        image::read_rgba(&gpu.device, &gpu.queue, &self.texture, opaque, !opaque).map(|(_, _, px)| px)
     }
 }
 
@@ -434,9 +701,118 @@ pub fn poll_for(d: Duration) {
     let t0 = std::time::Instant::now();
     while t0.elapsed() < d {
         poll();
-        if !EVENTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        if events(|e| !e.is_empty()) {
             return;
         }
         std::thread::yield_now();
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    #[test]
+    fn lazy_surface_defers_empty_frames_and_retries_transient_misses() {
+        use std::{cell::Cell, rc::Rc};
+        let count = Rc::new(Cell::new(0));
+        let calls = count.clone();
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        set_optional_window_surface((8, 4), (4., 2.), format, move || {
+            calls.set(calls.get() + 1);
+            Ok(None)
+        });
+        WINDOW.with(|window| {
+            let mut w = window.borrow_mut();
+            assert_eq!(w.dimensions(), Some((8, 4, 4., 2.)));
+            assert_eq!(w.format(), Some(format));
+            assert_eq!(count.get(), 0);
+            w.acquire().unwrap();
+            w.acquire().unwrap();
+            assert_eq!(count.get(), 1);
+            assert!(w.target.is_none());
+        });
+        clear_window_target();
+        let (device, _) = wgpu::Device::noop(&Default::default());
+        let image = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 8, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        set_window_target(&image, 4., 2.);
+        WINDOW.with(|window| assert!(window.borrow().target.is_some()));
+        clear_window_target();
+    }
+
+    #[test]
+    fn reload_releases_android_allocations_and_isolates_pending_maps() {
+        let (dev, _) = wgpu::Device::noop(&Default::default());
+        let stale = completion(11., 1);
+        completion(12., 0)(0);
+        for _ in 0..8 {
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.writes.push(1, 0, &[0; 8192], true);
+                st.writes.belt = Some(wgpu::util::StagingBelt::new(dev.clone(), BELT_CHUNK));
+                st.stats.writes = 1;
+                st.canvases.push(None);
+                st.command_words.resize(2048, 0);
+                st.pending_uploads = true;
+                assert_eq!(st.slab.insert(res::Res::CommandBuffer(None)), 1);
+            });
+            reset_page(false);
+            STATE.with(|s| {
+                let st = s.borrow();
+                assert_eq!(st.writes.staging.capacity(), 0);
+                assert_eq!(st.writes.ops.capacity(), 0);
+                assert!(st.writes.belt.is_none());
+                assert_eq!(st.stats.writes, 0);
+                assert_eq!(st.canvases.capacity(), 0);
+                assert_eq!(st.command_words.capacity(), 0);
+                assert!(!st.pending_uploads);
+                assert_eq!(st.slab.live, 0);
+            });
+        }
+        let current = completion(13., 1);
+        std::thread::spawn(move || {
+            stale(1);
+            current(0);
+            assert!(events(|e| e.is_empty()));
+        }).join().unwrap();
+        assert_eq!(events(std::mem::take), [(13., 0, 1)]);
+    }
+
+    #[test]
+    fn coalesced_writes_preserve_order_and_contents() {
+        // Same page inputs applied via each path must produce identical bytes,
+        // including partial overlaps, destination gaps and switching buffers.
+        let input = [
+            (0, 0, 12, 1), (0, 12, 8, 2), (0, 0, 20, 3), (0, 12, 4, 4),
+            (0, 16, 4, 5), (1, 0, 4, 6), (1, 8, 4, 7), (1, 8, 4, 8),
+            (0, 8, 4, 9), (0, 12, 4, 10),
+        ];
+        let apply = |tuned| {
+            let mut writes = Writes::default();
+            let mut out = [[0u8; 32]; 2];
+            for &(id, dst, size, byte) in &input {
+                writes.push(id, dst, &vec![byte; size], tuned);
+            }
+            for &(id, dst, src, len) in &writes.ops {
+                out[id as usize][dst as usize..dst as usize + len as usize]
+                    .copy_from_slice(&writes.staging[src as usize..(src + len) as usize]);
+            }
+            (out, writes.ops.len(), writes.staging.len())
+        };
+        let stock = apply(false);
+        let tuned = apply(true);
+        assert_eq!(stock.0, tuned.0);
+        assert_eq!(tuned.1, 5);
+        assert!(tuned.2 < stock.2);
     }
 }

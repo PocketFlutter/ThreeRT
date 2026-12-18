@@ -1,12 +1,12 @@
 {
-  "name": "@threert/cli",
-  "version": "0.1.1",
+  "name": "@threert/clients-cli",
+  "version": "0.1.2",
   "private": true,
-  "description": "The threert developer CLI: create, dev, check, pack, and live terminal control for macOS, iOS, and Web clients.",
+  "description": "The threert Apple path-tracing developer CLI: create, dev, check, pack, and live terminal control for clients/macos, clients/ios, and Web.",
   "license": "MIT",
   "type": "module",
   "bin": {
-    "threert": "./src/cli.ts"
+    "threert-clients": "./src/cli.ts"
   },
   "exports": {
     ".": "./src/index.ts"

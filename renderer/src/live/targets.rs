@@ -31,6 +31,8 @@ pub(super) fn tonemap_lut(p: &crate::desc::PostPreset) -> Vec<u16> {
 pub(crate) fn live_source() -> &'static str {
     concat!(
         include_str!("../../shaders/records.wgsl"),
+        include_str!("../../../gpu/shaders/brdf.wgsl"),
+        include_str!("../../../gpu/shaders/reflection.wgsl"),
         include_str!("../../shaders/live/common_refl.wgsl"),
         include_str!("../../shaders/live/denoise.wgsl"),
         include_str!("../../shaders/live/compose_upscale.wgsl"),
@@ -172,6 +174,7 @@ impl Targets {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         g.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &lut_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -189,6 +192,7 @@ impl Targets {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         g.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &dirt_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -274,6 +278,14 @@ impl Targets {
                 let layout::Kind::Storage { stride, len, .. } = b.kind else { unreachable!("layout::check") };
                 let elements = match count {
                     layout::Count::Pixels(k) => k * n,
+                    layout::Count::FogCells(k) => {
+                        let (fx, fy, fz) = layout::fog_grid(w, h);
+                        k * (fx * fy * fz) as u64
+                    }
+                    layout::Count::FogSums => {
+                        let (fx, fy, fz) = layout::fog_grid(w, h);
+                        (fx * fy * (fz + 1)) as u64
+                    }
                     layout::Count::Quarter => quarter,
                     layout::Count::Bloom => bloom_texels,
                     layout::Count::Declared => len,

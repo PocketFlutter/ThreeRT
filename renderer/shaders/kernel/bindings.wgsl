@@ -33,7 +33,7 @@ const TRACE_CLOSEST: u32 = 0u;
 const TRACE_SHADOW: u32 = 1u;
 const TRACE_ANY: u32 = 2u;
 // Any hit on any surface, an alpha-cutout's triangles by their maps, with no read of their texture (live emitter
-// shadow rays: `emitter_tr`; one without a map is opaque).
+// shadow rays: `emitter_tr`); a cutout the maps do not know by its alpha.
 const TRACE_ANY_OPAQUE: u32 = 3u;
 const TRI_MASKED: u32 = 2u;
 // Highest texture-page mip (texpack::MIPS - 1) and the ray-cone LOD bias (negative = sharper; accumulation antialiases).
@@ -67,7 +67,7 @@ override APPROX: u32 = 0u;
 const A_GLASS_SHADOWS: u32 = 1u;   // shadow rays to the analytic lights and the sky pass glass in full, untinted (`shadow_tr`)
 const A_MEDIA_SHADOWS: u32 = 2u;   // of the media only the homogeneous ones dim shadow rays (`media_shadows`)
 const A_CUTOUT_PATHS: u32 = 4u;    // cutouts are opaque to rays past a camera hit's own, off mirror paths (`cutouts_opaque`)
-const A_CUTOUT_EMITTERS: u32 = 8u; // emitters' shadow rays ask a cutout's map and read no texture; one without maps is opaque to them (`emitter_tr`)
+const A_CUTOUT_EMITTERS: u32 = 8u; // emitters' shadow rays ask a cutout's map and read no texture; one the maps do not know is asked its alpha (`emitter_tr`)
 const A_FAR_EMITTERS: u32 = 16u;   // the light tree proposes no emitter beyond LT_FAR (`lt_imp`; without a tree: the emitter cull)
 const A_CUTOUT_DEEP: u32 = 32u;    // of the cutouts a ray that sees (a camera ray, a mirror path's) meets, the CUTOUT_DEEP-th stands whole: the alpha is asked of those before it alone (`trace`, `trace_units`)
 const A_PATH_REG: u32 = 64u;       // normal-map mip variance roughness compensation, secondary-bounce roughness floor, clear-glass primary chain + outer Fresnel split, and reservoir / joint-guide specular reuse
@@ -93,6 +93,7 @@ const F_HMEDIA: u32 = 131072u; // homogeneous media (water): live attenuation of
 const F_AERIAL: u32 = 16777216u; // the sky's aerial perspective (aerial_tr) on segments ending on a surface
 const F_PROC: u32 = 262144u; // procedural geometry (ProceduralMesh): AABB candidates in every query, `surface_proc`
 const F_TINT: u32 = 524288u; // instance colours: OBJECT_STRIDE 4, `obj_tint`
+const F_OBJECT: u32 = 8388608u; // a material function reads the object's own space: OBJECT_STRIDE 7, `object_matrix`
 const F_UNLIT: u32 = 1048576u; // MeshBasicMaterial (MAT_UNLIT)
 const F_BACKGROUND: u32 = 2097152u; // scene.background (`sky_mis`)
 const F_VCOLOR: u32 = 4194304u; // vertex colours (`vcolor`)
@@ -117,7 +118,7 @@ struct Params {
     time: vec4<f32>,      // scene time (s), wetness, rain, -
     fog: vec4<f32>,       // density at fog height (1/m), height falloff (1/m), fog height, start distance (m)
     fog_color: vec4<f32>, // ambient inscattering radiance, max opacity
-    vol: vec4<f32>,       // volumetric scattering albedo (0 = off), HG anisotropy, extinction scale in range, -
+    vol: vec4<f32>,       // volumetric scattering albedo (0 = off), HG anisotropy, extinction scale in range; live: the fog's volume has its light (`fog_apart`: one more than its cells' records' slot; 0: a camera ray samples it)
     vol2: vec4<f32>,      // volumetric albedo tint rgb, range (m, 0 = unlimited)
     jitter: vec4<f32>,    // live: this frame's sub-pixel jitter x, y (every camera ray's); ray tracing off (1); -
     cache: vec4<f32>,     // live radiance cache (1 = on), history cap in samples, history cap in frames; the output is composed from its own guides (1: `seen_medium_at`)
@@ -125,7 +126,7 @@ struct Params {
     light_lod: vec4<f32>, // live light LOD (lib.rs emitter_lod): reference position, d0 (0 = off)
     emit_power: vec4<f32>, // the emitter CDF's power and cull as the CPU built it (lib.rs `EmitterCull`); not read here
     lod_view: vec4<f32>,   // emitter cull's view cone (lib.rs EmitterCull): forward direction, cos of the half-angle
-    ltree: vec4<f32>,      // light tree (ltree.rs): -, its entry count (bits: the moving emitters' first), - (the tail's share is the table's: `emitter_totals`), candidates at camera hits (0 = off)
+    ltree: vec4<f32>,      // light tree (ltree.rs): the fog's volume's grid (bits: `fog_grid`), its entry count (bits: the moving emitters' first), - (the tail's share is the table's: `emitter_totals`), candidates at camera hits (0 = off)
     procs: vec4<u32>,      // procedural geometry (F_PROC): -, object count, first record in `instances`, -
     aerial: vec4<f32>,     // the sky's aerial perspective (F_AERIAL): density multiple, Rayleigh scale, Mie scale, -
     background: vec4<f32>, // three.js scene.background (radiance), 1 (F_BACKGROUND)
@@ -133,9 +134,10 @@ struct Params {
     ltile2: vec4<u32>,     // the traced size they were built at; the output's pixels (`guide_at`), -
     lt_cam: array<vec4<f32>, 4>, // the camera they were built under: position (w = tan(fov/2)), forward (w = aspect), right, up
     table_first: array<vec4<u32>, 3>, // each table's first vec4 in `tables` (heap.rs `Table`): light tree (0), materials, lights, light groups; emitters, tex_info, objects, instances; media, energy LUT, glass energy, emitter triangles
-    word_first: array<vec4<u32>, 2>, // each stream's first word in `words` (heap.rs `Stream`): environment CDF (0), procedural data, vertex colours, the instances' rows; the triangles' indices, the cutouts' maps
+    word_first: array<vec4<u32>, 2>, // each stream's first word in `words` (heap.rs `Stream`): environment CDF (0), procedural data, vertex colours, the instances' rows; the triangles' indices, the cutouts' maps, the particles' data
     live_first: array<vec4<u32>, 2>, // the merged layout: each of group 1's vec4 sections' first vec4 in `ML.vecs` (heap.rs `Live`): cache values (0), refl, motion, direct; lists, first hits, (the first hits' vec4s), -
     live_len: vec4<u32>,   // and the vec4s of refl, motion, direct, lists
+    before: vec4<f32>,     // the frame drawn before this one (live): its scene time (s), -, -, - (`shown_change`)
 };
 
 // (`TriAttr`, a triangle's attributes, and `Pixel`, a sample in `accum`: records.wgsl.)
@@ -308,7 +310,17 @@ const INST_CUTOUT: u32 = 16u;
 const INST_GLASS: u32 = 32u;
 const INST_DEFORMS: u32 = 64u;
 // The instance's mesh is a particle system's: two triangles and an object a particle, from the record's object on.
+// Its record's n0.w then says where the data its node was given for its particles is (scene.rs `particle_rows_word`):
+// the rows a particle has (its low `PARTICLE_ROWS_BITS` bits) and, above them, its first row among the particles'
+// data (`particle_data_at`), a particle after another.
 const INST_PARTICLES: u32 = 128u;
+const PARTICLE_ROWS_BITS: u32 = 4u;
+const PARTICLE_ROWS: u32 = 15u;
+// The particles' data (heap.rs `Stream::ParticleData`): row `k`, four words (floats).
+fn particle_data_at(k: u32) -> vec4<f32> {
+    let b = P.word_first[1].z + k * 4u;
+    return bitcast<vec4<f32>>(vec4<u32>(words[b], words[b + 1u], words[b + 2u], words[b + 3u]));
+}
 const ROW_MATERIAL: u32 = 0xffffffu;
 const ROW_CUTOUT: u32 = 0x1000000u;
 const ROW_GLASS: u32 = 0x2000000u;
@@ -332,8 +344,9 @@ fn cutout_cell(u: f32, v: f32, n: u32) -> u32 {
     return j * (2u * n - j) + 2u * i + u32(across);
 }
 // What the map says of the point (u, v) of triangle `rank` of section `part` of an instance whose rows begin at
-// `rows`: 1 solid, 0 a hole, -1 the section has no map (a material whose function may change its opacity, a
-// section an edit made). A cell that is a part of both counts as the larger part (its state's low bit).
+// `rows`: 1 solid, 0 a hole, -1 the maps do not know the section (a material whose function writes its opacity or
+// that was edited since they were made, a mesh an edit wrote): its alpha says. A cell that is a part of both counts
+// as the larger part (its state's low bit).
 fn cutout_mapped(rows: u32, part: u32, rank: u32, u: f32, v: f32) -> i32 {
     let run = row_word(rows, part, 3u) >> 1u;
     if (run == 0u) { return -1; }
@@ -480,6 +493,11 @@ var<private> split_frac: vec3<f32>;
 // by the light tree's pmf there (emit_mis).
 var<private> mis_x: vec3<f32>;
 var<private> mis_n: vec3<f32>;
+// A cell of the fog's volume holds no point nearer a lamp than its own half width, on average: its light from a lamp
+// at distance d is taken with d^2 + this (the square of that half width) for d^2, which has no spike at the lamp
+// (`fog_cells` sets it; 0, as everywhere else: the light as it is).
+var<private> fog_near2: f32 = 0.0;
+fn fog_soft(dist: f32) -> f32 { return select(1.0, dist * dist / (dist * dist + fog_near2), fog_near2 > 0.0); }
 var<private> dl_spec: vec3<f32>;
 // At camera hits, the direct light from directional lights (the sun: a tiny disk, so nearly deterministic) and its
 // specular part: the live viewport keeps it in a signal of its own (no denoiser; short history while things change).

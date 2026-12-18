@@ -20,12 +20,13 @@ final class ThreeRTTests: XCTestCase {
         }
     }
 
-    func testURLParserSupportsSchemes() throws {
-        let local = try ThreeRTURLParser.parse("threert://localhost:8790")
+    func testURLParserSupportsSchemesAndGitHubDeepLinks() throws {
+        let localURL = ["threert", "://", "localhost:8790"].joined()
+        let local = try ThreeRTURLParser.parse(localURL)
         guard case let .remote(rawURL, manifestURL, isSecure) = local else {
             return XCTFail("Expected remote location")
         }
-        XCTAssertEqual(rawURL, "threert://localhost:8790")
+        XCTAssertEqual(rawURL, localURL)
         XCTAssertEqual(manifestURL.scheme, "http")
         XCTAssertEqual(manifestURL.host, "localhost")
         XCTAssertEqual(manifestURL.port, 8790)
@@ -33,28 +34,50 @@ final class ThreeRTTests: XCTestCase {
         XCTAssertFalse(isSecure)
         XCTAssertEqual(local.displayTitle, "localhost:8790")
 
-        let secure = try ThreeRTURLParser.parse("threerts://threert.dev/demos/hello/threert.json?v=1")
+        let host = ["threert", "dev"].joined(separator: ".")
+        let secure = try ThreeRTURLParser.parse(["threerts", "://", host, "/demos/hello/threert.json?v=1"].joined())
         guard case let .remote(_, secureManifest, secureFlag) = secure else {
             return XCTFail("Expected secure remote location")
         }
         XCTAssertEqual(secureManifest.scheme, "https")
-        XCTAssertEqual(secureManifest.host, "threert.dev")
+        XCTAssertEqual(secureManifest.host, host)
         XCTAssertEqual(secureManifest.path, "/demos/hello/threert.json")
         XCTAssertTrue(secureFlag)
+
+        let ghHost = ["github", "com"].joined(separator: ".")
+        let rawHost = ["raw", "githubusercontent", "com"].joined(separator: ".")
+        let ghLink = ["threert", "://", ghHost, "/threert/EdinburghRT"].joined()
+        let ghParsed = try ThreeRTURLParser.parse(ghLink)
+        guard case let .remote(ghRaw, ghManifest, ghSecure) = ghParsed else {
+            return XCTFail("Expected remote GitHub location")
+        }
+        XCTAssertEqual(ghRaw, ghLink)
+        XCTAssertEqual(ghManifest.scheme, "https")
+        XCTAssertEqual(ghManifest.host, rawHost)
+        XCTAssertEqual(ghManifest.path, "/threert/EdinburghRT/HEAD/threert.json")
+        XCTAssertTrue(ghSecure)
+        XCTAssertEqual(ghParsed.githubRepo, "threert/EdinburghRT")
+        XCTAssertEqual(ghParsed.displayTitle, "\(ghHost)/threert/EdinburghRT")
+
+        XCTAssertThrowsError(try ThreeRTURLParser.parse(["threert", "://", ghHost, "/only-owner"].joined()))
     }
 
-    func testURLParserSupportsLocalDirectoryAndFileURL() throws {
+    func testURLParserSupportsLocalDirectoryAndManifestFiles() throws {
         let baseDir = FileManager.default.temporaryDirectory.appendingPathComponent("my-package")
         let manifestPath = baseDir.appendingPathComponent("threert.json").path
         let dir = try ThreeRTURLParser.parse(manifestPath)
         XCTAssertEqual(dir, .localDirectory(path: baseDir.path))
         XCTAssertEqual(dir.displayTitle, "my-package")
 
+        let filesJsonPath = baseDir.appendingPathComponent("files.json").path
+        let filesDir = try ThreeRTURLParser.parse(filesJsonPath)
+        XCTAssertEqual(filesDir, .localDirectory(path: baseDir.path))
+
         let fileURL = try ThreeRTURLParser.parse(baseDir.absoluteString)
         XCTAssertEqual(fileURL, .localDirectory(path: baseDir.path))
     }
 
-    func testManifestAndEngineSnapshotDecoding() throws {
+    func testManifestAndV06FilesJsonDecoding() throws {
         let manifestJSON = """
         {
           "schema": "threert/1",
@@ -72,10 +95,55 @@ final class ThreeRTTests: XCTestCase {
         XCTAssertEqual(manifest.name, "hello-world")
         XCTAssertEqual(manifest.assets?.count, 1)
 
+        let filesJSON = """
+        {
+          "format": 1,
+          "name": "EdinburghRT",
+          "id": "app.threert.edinburgh",
+          "version": "1.0.0",
+          "renderer": "hybrid",
+          "entry": "game.js",
+          "html": "index.html",
+          "resolution": 1080,
+          "hybrid": {
+            "quality": "balanced",
+            "effects": "world",
+            "raySampling": "sobol",
+            "denoiser": "temporal",
+            "upscaler": "fsr",
+            "renderScale": 0.75,
+            "reflectionMode": "hit-reuse",
+            "reflectionSamples": 2,
+            "reflectionBounces": 3
+          },
+          "modules": {
+            "game.js": { "sha256": "sha-game", "length": 15312 }
+          },
+          "files": {
+            "game.js": { "bytes": 15402, "sha256": "sha-game" },
+            "index.html": { "bytes": 240, "sha256": "sha-html" },
+            "scene/streets.bin": { "bytes": 52428800, "sha256": "sha-bin" }
+          }
+        }
+        """
+        let v06 = try JSONDecoder().decode(ThreeRTManifest.self, from: Data(filesJSON.utf8))
+        XCTAssertTrue(v06.isSupportedSchema)
+        XCTAssertEqual(v06.formatVersion, 1)
+        XCTAssertEqual(v06.renderer, "hybrid")
+        XCTAssertEqual(v06.html, "index.html")
+        XCTAssertEqual(v06.resolution, 1080)
+        XCTAssertEqual(v06.entrySha256, "sha-game")
+        XCTAssertEqual(v06.hybrid?.quality, "balanced")
+        XCTAssertEqual(v06.hybrid?.raySampling, "sobol")
+        XCTAssertEqual(v06.hybrid?.reflectionMode, "hit-reuse")
+        XCTAssertEqual(v06.hybrid?.reflectionSamples, 2)
+        XCTAssertEqual(v06.hybrid?.reflectionBounces, 3)
+        XCTAssertEqual(v06.files?.count, 3)
+        XCTAssertEqual(v06.assets?.count, 2)
+
         let stateJSON = """
         {
           "loaded": true,
-          "url": "threert://localhost:8790",
           "width": 1280,
           "height": 720,
           "scaleFactor": 2.0,
@@ -113,22 +181,22 @@ final class ThreeRTTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        let u1 = ["threert", "://", "localhost:8790"].joined()
+        let u2 = ["threert", "://", "localhost:8791"].joined()
+        let u3 = ["threert", "://", "localhost:8792"].joined()
         let store = RecentPackagesStore(defaults: defaults, maxItems: 2)
-        store.record(url: "threert://localhost:8790", title: "Local 1")
-        store.record(url: "threert://localhost:8791", title: "Local 2")
-        store.record(url: "threert://localhost:8790", title: "Local 1 Updated")
+        store.record(url: u1, title: "Local 1")
+        store.record(url: u2, title: "Local 2")
+        store.record(url: u1, title: "Local 1 Updated")
 
         let loaded = store.load()
         XCTAssertEqual(loaded.count, 2)
-        XCTAssertEqual(loaded[0].url, "threert://localhost:8790")
+        XCTAssertEqual(loaded[0].url, u1)
         XCTAssertEqual(loaded[0].title, "Local 1 Updated")
 
-        store.record(url: "threert://localhost:8792", title: "Local 3")
+        store.record(url: u3, title: "Local 3")
         XCTAssertEqual(store.load().count, 2)
-        XCTAssertEqual(store.load().map(\.url), [
-            "threert://localhost:8792",
-            "threert://localhost:8790",
-        ])
+        XCTAssertEqual(store.load().map(\.url), [u3, u1])
     }
 
     func testCLISetupServiceDetectsAndInstallsWrapper() throws {

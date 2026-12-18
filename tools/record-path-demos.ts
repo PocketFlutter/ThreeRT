@@ -124,12 +124,13 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
-import { PMREMGenerator, ThreeRTRenderer } from "@threert/three";
+import { PMREMGenerator, PathTracedRenderer } from "@threert/three/path";
 
 async function main() {
-  const renderer = new ThreeRTRenderer({
+  const renderer = new PathTracedRenderer({
     antialias: true,
     preset: "cinematic",
+    look: "preset",
     rendering: { quality: "quality" },
   });
   renderer.setPixelRatio(window.devicePixelRatio || 1);
@@ -313,12 +314,13 @@ main().catch((e) => { console.error(e); });
 const demo2Code = `
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import { ThreeRTRenderer, ThreeRTSkyAtmosphere, attachMaterialFunction } from "@threert/three";
+import { PathTracedRenderer, ThreeRTSkyAtmosphere, attachMaterialFunction } from "@threert/three/path";
 
 async function main() {
-  const renderer = new ThreeRTRenderer({
+  const renderer = new PathTracedRenderer({
     antialias: true,
     preset: "cinematic",
+    look: "preset",
     rendering: { quality: "balanced" },
   });
   renderer.setPixelRatio(window.devicePixelRatio || 1);
@@ -432,12 +434,13 @@ writeRichHdrPanorama(hdrFile);
 const demo3Code = `
 import * as THREE from "three";
 import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
-import { ThreeRTRenderer } from "@threert/three";
+import { PathTracedRenderer } from "@threert/three/path";
 
 async function main() {
-  const renderer = new ThreeRTRenderer({
+  const renderer = new PathTracedRenderer({
     antialias: true,
     preset: "cinematic",
+    look: "preset",
     rendering: { quality: "quality" },
   });
   renderer.setPixelRatio(window.devicePixelRatio || 1);

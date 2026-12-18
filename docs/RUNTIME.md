@@ -322,6 +322,119 @@ crate.position.set(0, 5, 0);                     // a write moves the body there
   - Ids in a call (`body`, `collider`, `skip`, ...) are whole numbers however they are written: scene code hands
     back an id it read from an answer as a double.
 
+## Animation
+
+Scene code animates with three.js's animation system, under three.js's names and with its semantics
+(`AnimationMixer`, `AnimationAction`, `AnimationClip`, the keyframe tracks and interpolants, `PropertyBinding`,
+`AnimationObjectGroup`, `AnimationUtils`, `Clock`, `Timer`; `Bone`, `Skeleton`, `SkinnedMesh`, morph targets):
+packages/scene/src/animation.ts is three.js r187's module ported line for line, and packages/scene/src/skinning.ts
+its skinned mesh. A mixer works on any object of the scene (a mesh's position, a material's opacity, a light's
+intensity, a camera) as it does in three.js. On a glTF model it works on the file's clips, and the engine does the
+sampling:
+
+```ts
+import { AnimationMixer, GLTFModel, LoopOnce } from "@threert/scene";
+
+const model = new GLTFModel("characters/mannequin.glb");
+const mixer = new AnimationMixer(model);
+const idle = mixer.clipAction("Idle_Loop")!, walk = mixer.clipAction("Walk_Loop")!;   // or model.animations[k]
+idle.play();
+// ... later, in a handler:
+walk.reset().play();
+idle.crossFadeTo(walk, 0.3, true);
+// ... every frame:
+mixer.update(f.dt);
+
+const hand = model.getObjectByName("hand_r")!;      // a Bone: the file's node, where the pose puts it
+hand.add(sword);                                    // it is held
+model.getObjectByName("Head")!.rotation.y = look;   // turned by the game, over the clips
+const face = model.getObjectByName("Face") as Object3D & { morphTargetInfluences: number[]; morphTargetDictionary: Record<string, number> };
+face.morphTargetInfluences[face.morphTargetDictionary.smile] = 0.7;
+```
+
+**A model's pose** is three things that add up, in this order (packages/scene/src/model.ts):
+
+1. `model.animation`: a pose stated outright (`AnimationPose`: a clip at a time, `layers` of clips each with a time
+   and a weight, `nodes` by name or `#index` as 4, 7 or 10 numbers, `morphs` by node).
+2. Its mixers' actions on `model.animations`, the file's clips (`ModelClip`: a name and a `duration`). The mixer works
+   out each action's time and weight as three.js does (fades, warps, loop modes, time scales, events); the model hands
+   them to the engine as the pose's layers, and the engine samples the clips and blends them. A clip's keys never
+   cross to the script, so a crowd of mixers costs the script a few numbers a model.
+3. Its nodes as objects. `getObjectByName` with the name of a node of the file makes all of them objects under the
+   model, as the file has them (`materializeNodes()` does so without a name): a `Bone` for a skin's joint, an
+   `Object3D` otherwise, a mesh node with `morphTargetInfluences` and `morphTargetDictionary`. After every
+   `mixer.update` (and before a sync, for `animation`) they are where the engine's pose puts them
+   (`__engine.modelPose`), so scene code reads a bone as three.js code does. What scene code then changes of one is
+   sent with the pose (its `nodes` and `morphs`): a node no clip animates keeps it, a node a clip animates is the
+   clip's again at the next update, as in three.js. Things parented to a node move with it. A model whose nodes
+   were never asked for has no objects for them, and costs nothing for them.
+
+**Who samples.** A clip that is the file's own as it is, blended plainly, is the engine's to sample (`hosted`). A
+clip scene code made (keyframe tracks naming the model's nodes), a part of one (`AnimationUtils.subclip`), an additive
+one (`makeClipAdditive`), or one whose `tracks` scene code took cannot be: a mixer plays such a clip on a model's nodes
+itself, in the script, by three.js's own code, and from then on every clip of that model (one blend has one place);
+the engine is sent the result as the pose's `nodes` and `morphs`. A `ModelClip`'s `tracks`, when asked for, are what
+three.js's `GLTFLoader` makes of the file (the nodes by their objects' names, a cubic spline by the loader's
+interpolant), so code that filters or edits tracks reads the same. Hosted is the fast path, scripted the general one;
+which a model is on changes nothing scene code sees.
+
+**The blend** is three.js's `PropertyMixer`, a property at a time (a node's translation, its rotation, its scale, a
+mesh node's weights), in the mixer's order: the first clip that has the property sets it, each later one moves it
+toward its own value by its share of the weights so far (rotations along the shorter arc, so the order counts), and
+where the weights sum to less than 1 the file's value has the rest. renderer/src/skin.rs `Model::evaluate` is that
+rule in the engine; `desc::Layer` carries what it needs beyond a clip, a time and a weight (the time in double
+precision: a key is found by it; `within`, for an action stopped between two updates, whose properties that another
+active action animates too stay as they were until the next update while the rest go back at once).
+
+**Morph targets** of a model are the engine's: the file's targets (positions and normals; a mesh's weights, a node's
+over them, `extras.targetNames`), weight channels of clips (step, linear, cubic spline), the pose's `morphs` over
+them. The skinning pass applies them before the skin (shaders/skin.wgsl: a corner names its vertex of the scene's
+morph table, `Scene::morphs`, whose deltas it adds by the weights that follow its pose's matrices in the palette); a
+build and a query apply them on the CPU (`Model::triangles`), and the two agree. A model with targets and no skin is
+a mesh that deforms, like a skinned one.
+
+**Scene code's own meshes.** A `SkinnedMesh` bound to a `Skeleton` of `Bone`s (`skinIndex` / `skinWeight`
+attributes), and a `Mesh` whose geometry has `morphAttributes` (with `morphTargetInfluences`), are deformed by the
+scene binding on the CPU, as three.js's vertex shader would (skinning.ts `Deformed`), into a geometry of the mesh's
+own that is sent again, in place, when a bone or an influence changed. That is for geometry a script builds; a
+character belongs in a model file, where the GPU skins it.
+
+**Where it differs from three.js**, on purpose or for now:
+
+- A model is a `GLTFModel(uri)`, not a `GLTFLoader`'s scene: the file's nodes are objects only once asked for, and a
+  mesh node is not a `Mesh` (the file's geometry and materials are the engine's).
+- What a property goes back to when its actions stop, and what weights below 1 leave room for, is the file's value;
+  in three.js it is the value the property had when the first of its actions was activated.
+- A script-sampled model is sent every changed node each frame: fine for a hero, not for a crowd (below).
+- `SkeletonHelper` is not there (the package has no lines), a `Skeleton` has no bone texture, and the three.js
+  devtools hook is not announced to.
+- A page (renderer/web) is given no model files by this repository's page yet (`provide` has no caller), so a
+  `GLTFModel` and its clips are the native runtime's; a mixer on scene code's own objects runs anywhere.
+
+**What it costs** (Apple M4, 2026-12-12; games/bistro-crowd with 150 walkers and 60 vans along Bistro's path at
+the 0.5 floor, `node tools/bench-crowd.ts --seconds 20`, a run each; p50, ms):
+
+| | main (a413ff6) | this, poses stated outright | this, a mixer a walker (`--room w150-v60-mix`) |
+|---|---|---|---|
+| frame interval | 36.75 | 36.94 | 36.85 |
+| GPU | 28.19 | 28.29 | 28.22 |
+| frame script (JavaScript) | 6.02 | 6.11 | 6.47 |
+| the poses' matrices | 0.62 | 0.66 | 0.64 |
+| uploads | 0.70 | 0.72 | 0.69 |
+
+No run was repeated against itself: differences under 0.2 ms are not told from the spread between runs. A mixer a
+walker costs the script about 0.4 ms for 150 (under 3 microseconds a mixer a frame); the engine's work is the same
+(one clip, whole, is sampled as before: `Model::evaluate`'s direct path). A script-sampled model was not measured.
+
+**What holds it to three.js**, without a GPU: `node tools/check-animation.ts` (CI runs it on the tests' model as
+the last step of `tools/web-engine.ts`) poses two model files (the tests' own,
+with morph targets and stepped keys, and a 67-node character with 43 clips) by scripts of mixer calls, fixed and
+random, three ways, and compares every node and weight after every call with three.js r187's own `GLTFLoader` and
+`AnimationMixer`: the engine's blend (renderer/web's module in Node, the same Rust as the native engine's) within
+5e-7, the script's sampling bit for bit, the nodes' objects within 5e-7. packages/scene/test/three-compat-animation-*
+hold the ported module to three.js value for value (153 tests: every action state, binding and event of 138 scripted
+and 44 random timelines), three-compat-skinning the skinned mesh and the morph targets vertex by vertex.
+
 ## The host channel
 
 A script has no I/O and no timers, and the engine draws the scene and nothing else. What a game needs beyond that
@@ -833,9 +946,10 @@ core.write_stream("screen", 640, 360, &rgba)?;                  // LiveCore, bef
   the picture the scene was described with.
 - **A size other than the texture's** is resized to it (the packer shrinks a power-of-two texture of 512 or more
   by its gutters).
-- **For a picture that changes every frame, emit it from a material function** (docs/MATERIAL_FUNCTIONS.md):
-  emission from a function keeps the live view's short history, so the screen shows this frame's picture and
-  not a blend of the last sixteen.
+- **For a picture that changes every frame, emit it from a material function that says `o.animated = true`**
+  (docs/MATERIAL_FUNCTIONS.md): the live view keeps a short history there, so the screen shows this frame's
+  picture and not a blend of the last sixteen. (A function that reads `i.time` need not say it: what it emits is
+  animated. One that only samples the picture does not read the clock.)
 - The script side has no call for it: pictures come from the app (`write_stream`), not through the script
   runtime. A script's own `DataTexture` with `needsUpdate` is another texture under its number: written over the
   old one where it is as large, else placed as a new one ("What comes in place", below).
@@ -866,6 +980,32 @@ at the end. `THREERT_EDIT_LOG=1` says where a rebuild was decided, and a frame's
   two entries, the same slot, the same pages, the picture a build's).
 - **Materials.** A new one, its maps and its function with it; a material given other maps, another function or
   none. (Not one that is a particle's, `transparent`, or has vertex colours: those say where triangles are kept.)
+- **What an edit changes on a surface that does not move.** A material whose record an edit changed (its colour,
+  its emission, a parameter of its function) shows something else in the next frame than in the last, and no motion
+  vector says so; nor does one say what a function that reads the clock shows now. For the one frame after an
+  edit, the view gives the kernel the record the material had in the frame before, beside its own
+  (`Tables::put_material`, `edited_records`, `settle_edited`), and the kernel shades the camera's hit a second time
+  as that frame had it (that record, that frame's scene time) and says by what share what shows there differs
+  (geometry_surface.wgsl `shown_change`: colour and emission as under one display white of light, the normal by
+  its turn, roughness and metalness by their difference). The share goes with the sample. A reconstruction has it
+  in its reactive mask; the built-in upscaler holds its history to this frame's samples by it, as it does a moving
+  pixel's, with the samples around and for the frame after as well (the measure is of one point of a pixel, and the
+  edge of what changed lies between points). What the edit left as it was keeps its history: a parameter that
+  moves a pattern costs the rest of the surface nothing, nor does a colour set a thousandth lighter every frame.
+  (Told by its material alone, a whole wall lit by a floor's bounce and edited so every frame lost its history:
+  its error against a converged frame went from 0.05 to 0.40 of its level, and it was a sixth darker; at half the
+  render scale 0.73 and three fifths.) A material set again as it is keeps no record. Not measured: a texture
+  whose pixels were written again (the pixels before are gone; `o.animated`, above), what an object's own data
+  changes (a power edit marks its surfaces animated for half a second), an opacity that moves the hit to another
+  surface. Checked: `a_material_an_edit_changed_keeps_the_record_it_had_until_the_frame_after_is_drawn` (no GPU),
+  `what_an_edit_of_a_material_changed_is_measured_in_the_frame_after`, and the render tests
+  `upscale/marching-bars-live`, `upscale/marching-bars-clock-live` and their `compose/` pair at half the render
+  scale (bars of light moved three pixels a frame, by a parameter and by the clock: the wall a bar has left over
+  the bar, before / now: 0.00021 / 0, 0.0034 / 0, 0.00033 / 0, 0.028 / 0.000001). Arrows of light marching 4.3
+  pixels a frame over a dark panel, 9 display whites, 1280 x 720 on an M4, 2026-12-14: of the pixels that are dark
+  in a converged frame, those above 24 of 255 in the live one, the pattern moved by the clock / by a parameter:
+  1.37 % / 4.34 % before, none / none now; at half the render scale 0.87 % / 1.51 %, none / none; under
+  `metalfx-denoised` 0.62 % / 14.89 %, 0.62 % / 2.02 %.
 - **Material functions.** The scene keeps its functions by number, and one that comes takes the next
   (`LiveCore::set_functions`). The kernel with them is another module.
 - **The kernel's variant.** A feature a scene first uses (fog, glass, a clear coat, a texture, a cutout or a
@@ -1730,7 +1870,12 @@ Vertices and indices, one layout for hardware and software traversal (`renderer/
 
 ## Random numbers
 
-`shaders/sample.wgsl`: shuffled, Owen-scrambled Sobol (Burley 2020; Cycles' Sobol-Burley), four dimensions padded by
+The path tracer and hybrid WebGPU backend compile the same [Sobol functions](../gpu/shaders/sequence.wgsl)
+and [reflection geometry](../gpu/shaders/reflection.wgsl). They share the sequence and virtual-image math.
+Each renderer owns its own history layout, validation, and sampling policy. The hybrid pass uses two
+dimensions for per-frame stratified sampling when [enabled](../webgpu/HYBRID.md#ray-sampling).
+
+`shaders/sample.wgsl` uses shuffled, Owen-scrambled Sobol (Burley 2020, Cycles' Sobol-Burley), four dimensions padded by
 dimension ids. Each decision at a path vertex has an id (`rng_dim`: path, vertex, slot `D_*`; `rng_sub`: a loop's
 iteration or a light), which seeds the scramble: one id's samples are stratified over the sample index (the sample
 offline, the frame live; 16 bits), ids are uncorrelated.
@@ -1771,7 +1916,7 @@ view, the way to hold a live picture to the offline one).
 | 1 `A_GLASS_SHADOWS` | shadow rays to the analytic lights and the sky pass glass in full, untinted | light under tinted glass 4.3 x (`shadow/glass-tint`) | a glass scene +34 % (khronos-transmission 5.20 -> 6.97 ms) |
 | 2 `A_MEDIA_SHADOWS` | only homogeneous media dim shadow rays: smoke and fire cast no shadow | light behind optical depth 1: e x (`shadow/medium`) | the Bistro slice +0.84 ms (9 %), the fire scene +0.10 |
 | 4 `A_CUTOUT_PATHS` | cutouts are opaque to rays past a camera hit's own, off mirror paths | a camera hit's own light is whole (`sky/cutout-clear-live`: its samples take the share those rays cannot bring, `light_mis`); what a cutout lights sends nothing on (`sky/cutout-bounce`: black) | Bistro +1.63 ms of 8.54 |
-| 8 `A_CUTOUT_EMITTERS` | at a camera hit, emitters' shadow rays ask a cutout's map (its triangles' cells, solid or hole, made once from its alpha: renderer/src/cutout.rs) in one query and read no texture; a cutout without maps (a material whose function may change its opacity; one whose material or texture was edited since the maps were made; a mesh an edit wrote) is opaque to them | a camera hit's light past a cutout is whole (`shadow/cutout-emitter-live`, `shadow/cutout-emitter-side-live`); a cell is two texels wide, sixteen on Bistro's widest cards, and offline by the maps its foliage reads 0.9999 and 0.9994 of the light the alpha test gives | Bistro's frame +14 % (16.0 -> 18.2 ms at the street's first view, 17.9 -> 20.6 over its walk) |
+| 8 `A_CUTOUT_EMITTERS` | at a camera hit, emitters' shadow rays ask a cutout's map (its triangles' cells, solid or hole, made once from its alpha: renderer/src/cutout.rs) in one query and read no texture; a cutout the maps do not know (a material whose function writes its opacity; one whose material or texture was edited since the maps were made; a mesh an edit wrote) is asked its alpha where such a ray meets it, the function's too, as offline (`shadow/cutout-function-emitter-live`, `shadow/cutout-emitter-geometry-edit-live`): the rays that meet one pay the test, no other | a camera hit's light past a cutout is whole (`shadow/cutout-emitter-live`, `shadow/cutout-emitter-side-live`); a cell is two texels wide, sixteen on Bistro's widest cards, and offline by the maps its foliage reads 0.9999 and 0.9994 of the light the alpha test gives | Bistro's frame +14 % (16.0 -> 18.2 ms at the street's first view, 17.9 -> 20.6 over its walk) |
 | 16 `A_FAR_EMITTERS` | the light tree proposes no emitter beyond 120 m; without a tree, the emitter cull (60 m, 120 m in view) | panels 150 m up: 3 % of their light (`light/emitter-far`); Kabukichō's and Tokyo's shots unchanged | Tokyo from the air 4.7 -> 9.2 ms; the 3 x 3 district +0.15 |
 | 32 `A_CUTOUT_DEEP` | of the cutouts a ray that sees (a camera ray, a mirror path's) meets, the eighth stands whole: the alpha is asked of the seven before it alone. Without it hardware traversal asks sixteen, then finds nothing, and software traversal asks every one (under hardware traversal every cutout passed is a ray query started again, which is what this bounds) | behind ten clear cards a glow is not seen (`cutout/deep`); Bistro's street view: 0.26 % of the picture's pixels off by more than 8 of 255, all in the trees' crowns, ΔE against the offline render 3.11 -> 3.13 | Bistro +1.1 ms of 20.3 (the output's guides 2.70 -> 3.35 ms, the camera hits 0.87 -> 1.33) |
 | 64 `A_PATH_REG` | normal-map mip variance widens microfacet roughness, secondary non-mirror bounces apply a roughness floor, `first_hit` and `guides` chain through up to four clear dielectric glass interfaces (single-sheet, solid two-face slabs, and double-glazed windows, rolling back curved lenses and gating bent-refraction history under motion) while splitting deterministic outer Fresnel reflection, and on `PipelineTier::Native` (`THREERT_TIER=native\|web`) 1-spp camera hits run two-pass spatiotemporal direct-light reservoir reuse (`direct_temporal` -> `direct`, `THREERT_LIGHT_REUSE=0` disables), two-pass first-bounce diffuse indirect reservoir reuse (`indirect_temporal` -> `indirect_spatial`, `THREERT_INDIRECT_REUSE=0` disables), and 9-tap joint-denoiser specular resolve | sub-texel normal sparkles, near-field diffuse indirect noise, and secondary fireflies softened; interior depth and 3D motion behind architectural glass replace the pane's | 1-spp diffuse indirect and specular boiling on streets/interiors, and storefront glass ghosting in motion |
@@ -1801,7 +1946,32 @@ cache's voxels, and later segments meet homogeneous media alone; depth of field 
 particles are lit from the cache's voxels; past a camera hit's own decisions the sampler is a hash, not Sobol
 (variance only). A camera ray's fog has three parts: its ambient light is light seen directly (the emission
 signal, unfiltered: as the surface's light it was divided by the surface's albedo and filtered with it), as the
-aerial haze is; its attenuation and its sampled scattering from lights are still the path's.
+aerial haze is; its sampled scattering from lights is kept in a volume of the view's own (below); its
+attenuation is still the path's.
+
+**The fog's volume.** The light the fog scatters towards the camera on the way to a surface is not the surface's.
+Wherever a frame filters and composes its lighting, and under a joint denoiser (every reconstruction but `off`,
+which shows the raw signal with that light in it, a sample a camera ray as offline; not in a view mode), no camera
+ray samples it: it is kept in a volume of the view's own, the frustum in cells. A cell is a tile of 16 output pixels (the
+volume is a little wider than the picture each way, so a cell a turning camera brings in has a history) between two
+view distances; there are 48 slices, their distance growing with the square of the slice, out to the fog's
+volumetric range or 128 m. The kernel's `fog_cells` lights a quarter of the cells a frame (all of them in a frame
+without a history: the first, a cut), a jittered point each: the directional lights, and a shadow ray each for the
+local lights and for one emissive point, with the phase toward the camera; a lamp's light is softened by the cell's
+size (its inverse-square spike at the lamp is what makes the cells about a lamp flicker). live.wgsl ("The fog's
+volume") keeps each cell's history where the cell was under the previous camera (`fog_blend`: up to 8 samples, 6
+while the scene's lighting changes: the air does not move with a surface, so nothing is lost behind a thing that
+passes), sums each column from the camera outward with the fog's own transmittance, the cells smoothed across
+columns (`fog_march`), and `gcompose` and `compose` read the sum at the pixel's own distance: before the sky as
+before a wall, with no albedo taken out of it or put under it, and a pole has the air before the pole. A joint
+denoiser has it as its overlay, which it scales and does not denoise (reconstruction.wgsl `rc_joint_inputs`: added
+over the surface it denoises, the sky's own with the sky). Past the
+volume's reach the fog is taken to be lit as the column's last cell is. Its cost does not follow the render scale:
+1.1 ms of a 31.6 ms frame at 1280 × 720 on an M4 (the cells' light 0.85), and 8 MB there beside the records' slot
+(16 bytes an output pixel). Tests: `fog/scatter-sky`, `fog/scatter-stripes`, their `-live` forms and at half the
+render scale `compose/fog-scatter-*`. What it does not do: a lamp that moves has its glow follow in the history's
+length; a cell lit on one side of a thin wall lights the fog on the other; reflections have the fog's attenuation
+and ambient light, not this.
 
 A live frame's paths are two passes of the kernel. `first_hit` traces every pixel's camera ray, once a frame (one
 jitter, no lens: the frame's samples share it), and leaves the hit (`first_hits`, 32 bytes a traced pixel:
@@ -1910,6 +2080,41 @@ renderer/target/release/threert-render play out/bundles/neon-reflections.js \
   --quality performance --reconstruction metalfx-denoised,metalfx,builtin --latency on
 ```
 
+### Generated frames: how they are shown
+
+Frame generation makes a picture; showing it is the viewer's (renderer/src/view.rs). A frame that has a generated
+one before it is two images on the display, the generated one and then the rendered one, and what makes that smooth
+is that each is on screen for the same time. The rules:
+
+- **The content runs at half the display's refresh rate at most** while frames are generated (`content_rate`: 30 on
+  a 60 Hz display, whatever `--fps` asks above it). The governors (render scale, bounces, samples) hold the frame
+  to that rate's period, with the generation's own time inside the frame time they measure.
+- **Each image is on screen for half the content's period at least, in whole refreshes** (one at least), less a
+  margin under a millisecond (`generated_shown_for`; `Queue::present_after`). At half the display's rate that is
+  one refresh each; a lower rate asked for gets the refreshes that fit in half its period (24 frames a second on a
+  60 Hz display: one, since 20.8 ms would be rounded up to two). That time is of the target, never of the frames'
+  measured interval: the measured interval is what those two times make it, and on a display of fixed refresh,
+  where a time rounds up to whole refreshes, a time taken from it only grows (33 ms, 50, 67, 100).
+- **No drawable is held while the frame is traced.** Both are taken once the frame's work is submitted, and both
+  presents are committed before the next frame's work (one command queue and one output: a present committed
+  after the next frame's passes would wait behind them, and show their picture).
+- **The display paces the content, not the loop's clock**, while frames are generated at half its rate
+  (`display_paced`): each of the two presents waits for a refresh, and the next frame is begun once both are
+  handed over. A clock set to the same rate is a second clock beside the display's, and the queue of images runs
+  out wherever it is the slower of the two. A rate asked for under half the refresh is the clock's to hold, as it
+  is without generated frames; the clock keeps due times (`next_due`: a frame begun late by the wake's delay does
+  not make the next ones late).
+- **Two frames in flight** (`latency: auto` is `off`): the CPU's part of a frame overlaps the GPU's part of the
+  one before. One in flight (`latency: on`) puts them one after the other.
+- **`frameGeneration: auto` is the frame rate's to say** (`generation_held`), over stretches of two seconds and
+  for five at least once changed. It is held back while the content cannot hold its rate with generated frames
+  (under 95 % of it: on a fixed refresh some image then stays for two refreshes and the next for one, a stutter
+  with no frame dropped), let go once a frame and its generated one would end inside the content's period with a
+  tenth to spare, and never runs where the content's rate is under 30 frames a second, which is too few to put a
+  frame between. The status's `detail` says why it is held. `2x` asked for by name runs whatever the rate.
+
+The viewer's `stats` count the two apart: `fps` is frames rendered a second, `shown_fps` images shown a second.
+
 ### Reconstruction: two contracts
 
 A path tracer's frame needs two jobs before post: remove the samples' noise, then bring the image to the output size
@@ -1995,7 +2200,7 @@ replicated. A runtime without the live renderer binding returns `false` from `se
 
 ### NVIDIA DLSS setup
 
-Install [NVIDIA DLSS SDK 310.9.1](https://github.com/NVIDIA/DLSS/tree/v310.9.1), the Vulkan SDK, and Clang
+Install [NVIDIA DLSS SDK 310.9.16](https://github.com/NVIDIA/DLSS/tree/v310.9.16), the Vulkan SDK, and Clang
 (including libclang for bindgen). Set `DLSS_SDK` and `VULKAN_SDK` to their SDK directories, then build:
 
 ```sh
@@ -2034,7 +2239,8 @@ Set `THREERT_RECONSTRUCTION` for a native process that embeds `LiveCore`, call `
 `set_reconstruction`), or send `{"cmd":"rendering","reconstruction":["metalfx-denoised","builtin"],"quality":"balanced"}`
 to a running `live` or `play` session (`{"cmd":"reconstruction","mode":"fsr"}` is the same with one setting). Launch
 flags (`--quality`, `--reconstruction`, `--frame-generation`, `--latency`) set the initial values. Viewer `stats` have
-the whole status under `rendering`, and `reconstruction`, `requested_reconstruction` and `reconstruction_fallback`;
+the whole status under `rendering`, and `reconstruction`, `requested_reconstruction` and `reconstruction_fallback`
+(and `fps`, `shown_fps`: "Generated frames" above);
 the `live --frame-log` records the method each frame ran and its fallback. Live `serve` jobs accept `reconstruction`
 (a method, a list or `auto`) and a numeric `scale`.
 
@@ -2086,7 +2292,7 @@ In the order a pixel goes through it:
 | Vignette | `vignette` | cos^4 of the field angle, whose tangent at the corner is 1.425 x the setting (0.4: the corners at 57 %). | cos^4 law |
 | Chromatic aberration | `chromaticAberration` (0 .. 5) | Red is read from a picture magnified by 0.2 % a unit about the centre, blue from one reduced by as much. | own design |
 | Colour grading | `colorGrading.whiteTemp`, `whiteTint`, `saturation`, `contrast`, `shadowsGain`, `highlightsGain` | White balance: Bradford adaptation from the illuminant of that temperature (CIE daylight locus from 4000 K, Planckian below 3000 K; the tint shifts it across the locus) to the 6500 K white. Then, on scene-linear ACEScg: saturation about the luminance, contrast as a power about 0.18, gains weighted to shadows (luminance under 0.09) and highlights (from 0.5, whole from 1). Scalar or RGB; 1 = none. | CIE 15, Krystek 1985, Lam 1985; own design |
-| Tone curve | `colorGrading.expandGamut`, `blueCorrection` | The Academy's reference rendering for an sRGB display (ACES 1.x RRT + ODT: its "glow" and "red modifier", per-channel tone scale in ACEScg between its 0.96 and 0.93 desaturations) with a tone curve of our own, two logistic branches in log exposure (`post::ToneCurve`: toe a power law to black, shoulder closing on 1.04). In front of it: the gamut expansion (bright saturated colours re-read in a wider gamut, by `expandGamut`), and the Academy's blue-light-artifact fix by `blueCorrection`, undone after the curve. Live this and the grading are a 48^3 table over log2 exposure (-10.5 .. 6.5 stops). | ACES 1.3 reference transforms (AMPAS licence); curve and expansion fitted |
+| Tone operator | `tonemapper.type`; `colorGrading.expandGamut`, `blueCorrection` | `"ue-filmic"`, the presets' and the one a `post` without the setting has: the film rendering, the Academy's reference rendering for an sRGB display (ACES 1.x RRT + ODT: its "glow" and "red modifier", per-channel tone scale in ACEScg between its 0.96 and 0.93 desaturations) with a tone curve of our own, two logistic branches in log exposure (`post::ToneCurve`: toe a power law to black, shoulder closing on 1.04). In front of it: the gamut expansion (bright saturated colours re-read in a wider gamut, by `expandGamut`), and the Academy's blue-light-artifact fix by `blueCorrection`, undone after the curve. Live this and the grading are a 48^3 table over log2 exposure (-10.5 .. 6.5 stops). Another name is one of the operators three.js's renderers have, each to its definition there (`node tools/check-tone-mapping.ts` puts them against three.js's own shader functions in this machine's Chrome: 1243 colours, the largest difference 0.003 of an 8-bit step): `"linear"` (none: the exposed picture, clipped at 1), `"reinhard"`, `"cineon"`, `"aces-filmic"`, `"agx"`, `"neutral"`. Under these the white balance and the grading above are the same, and the gamut expansion and the blue correction, which are the film rendering's, are not read. Live they are computed in the final pass and not read from a table: a table of this size puts a linear picture's black two 8-bit steps up and the Neutral operator's greys eight steps off, where the function costs a few operations. | ACES 1.3 reference transforms (AMPAS licence); curve and expansion fitted. The others: Reinhard et al. 2002; Hejl and Burgess-Dawson's film curve; Hill's fit of the reference rendering; Sobotka's AgX; the Khronos PBR Neutral tone mapper; constants as three.js r187 has them (MIT) |
 | Film grain | `filmGrain` (0 .. 1) | Zero-mean luminance noise on the encoded value, strongest in the mid-tones, new each frame (`THREERT_NO_GRAIN=1`: none). | own design |
 
 Measured against the previous release's look (its tables and seven reference pictures): the neutral ramp within 0.0004

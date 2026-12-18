@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 # (Without its default features: `net` is the native binary's sockets, not the library's.)
 threert-render = { path = "..", default-features = false }
-wgpu = "30"
+wgpu = "31"
 glam = "0.30"
 serde_json = "1"
 # The module's JavaScript side (tools/build-web.ts runs the wasm-bindgen CLI of this exact version on the build).
@@ -33,3 +33,7 @@ lto = "thin"
 [patch.crates-io]
 glamx = { path = "../third_party/glamx" }
 parry3d = { path = "../third_party/parry3d" }
+# Use the same wgpu build as the path tracer, including sparse TLAS writes.
+wgpu = { path = "../third_party/wgpu" }
+wgpu-core = { path = "../third_party/wgpu-core" }
+wgpu-hal = { path = "../third_party/wgpu-hal" }

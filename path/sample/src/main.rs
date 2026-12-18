@@ -1,6 +1,6 @@
 //! Native ThreeRT `--renderer path` Three.js host:
 //! Runs unmodified vanilla Three.js scenes (`import * as THREE from "three"`) rendered by
-//! `ThreeRTRenderer` (`@threert/three`) inside a JavaScriptCore realm over `threert-render` (`LiveCore`).
+//! `PathTracedRenderer` (`@threert/three/path`) inside a JavaScriptCore realm over `threert-render` (`LiveCore`).
 //!
 //! Supports both headless screenshot rendering (`--shot <out.png>`) and an interactive native window
 //! (`--window`, or default when `--shot` is omitted) with live mouse / wheel / keyboard forwarding for `OrbitControls`.
@@ -355,6 +355,7 @@ fn setup_realm(o: &Opts) -> Result<jsc::Context, i32> {
     native.set(c, "sys", sys);
     install_sys(c, sys);
     canvas2d::install(c, native);
+    #[cfg(not(windows))]
     net::install(c, native);
     path_host::install(c, native);
     c.global().set(
@@ -366,15 +367,27 @@ fn setup_realm(o: &Opts) -> Result<jsc::Context, i32> {
         )),
     );
 
+    // (A realm that does not come up ends as one that ran does: `end_realm`.)
     if let Err(e) = c.eval(&runtime_src, &o.runtime) {
         eprintln!("[js] runtime: {e}");
+        end_realm(Some(cx));
         return Err(1);
     }
     if let Err(e) = c.eval(&script_src, &o.script) {
         eprintln!("[js] script: {e}");
+        end_realm(Some(cx));
         return Err(1);
     }
     Ok(cx)
+}
+
+/// Ends a realm: what the host holds of the device, then what the page holds of the script's context (its timers'
+/// functions, its canvases: `rt::reset_page` releases them, so the context is still there for it), and the context
+/// last. In another order the page's values are released into a context that is gone.
+fn end_realm(cx: Option<jsc::Context>) {
+    path_host::reset();
+    rt::reset_page();
+    drop(cx);
 }
 
 fn run_headless(o: Opts) -> i32 {
@@ -393,11 +406,7 @@ fn run_headless(o: Opts) -> i32 {
 
     let cx = match setup_realm(&o) {
         Ok(cx) => cx,
-        Err(code) => {
-            path_host::reset();
-            rt::reset_page();
-            return code;
-        }
+        Err(code) => return code,
     };
     let c = cx.ctx();
 
@@ -459,9 +468,7 @@ fn run_headless(o: Opts) -> i32 {
     if let Some(out) = &o.shot {
         if !shot_written && path_host::frames_rendered() > 0 {
             if !write_shot(out) {
-                path_host::reset();
-                rt::reset_page();
-                drop(cx);
+                end_realm(Some(cx));
                 return 1;
             }
         }
@@ -471,9 +478,7 @@ fn run_headless(o: Opts) -> i32 {
         path_host::frames_rendered(),
         start.elapsed().as_secs_f64() * 1000.0
     );
-    path_host::reset();
-    rt::reset_page();
-    drop(cx);
+    end_realm(Some(cx));
     code
 }
 
@@ -704,9 +709,7 @@ impl ApplicationHandler for WindowApp {
         if let Some(rec) = self.recorder.as_mut() {
             rec.finish();
         }
-        path_host::reset();
-        rt::reset_page();
-        drop(self.cx.take());
+        end_realm(self.cx.take());
         drop(self.window.take());
     }
 }

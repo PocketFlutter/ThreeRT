@@ -5,7 +5,10 @@ import { networkInterfaces } from "node:os";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 
 export const REPO_ROOT = resolve(import.meta.dirname, "../../..");
-export const CLIENT_VERSION = "0.1.1";
+export const CLIENT_VERSION = "0.1.2";
+
+const GITHUB_HOST = "github.com";
+const RAW_GITHUB_HOST = "raw.githubusercontent.com";
 
 export interface PackageAssetEntry {
   path: string;
@@ -26,6 +29,69 @@ export interface ThreeRTPackageManifest {
   assets: PackageAssetEntry[];
 }
 
+export type ThreeRTRendererKind = "webgpu" | "hybrid";
+
+export interface HybridRayTracingOptions {
+  quality?: string;
+  effects?: string;
+  raySampling?: string;
+  denoiser?: string;
+  upscaler?: string;
+  renderScale?: number;
+  reflectionMode?: string;
+  reflectionSamples?: number;
+  reflectionBounces?: number;
+  maxTransparentLayers?: number;
+  maxTransmissionCrossings?: number;
+  ambientOcclusion?: boolean;
+  reflections?: boolean;
+  globalIllumination?: boolean;
+  [key: string]: string | number | boolean | undefined;
+}
+
+export interface V06PackageFileDigest {
+  bytes: number;
+  sha256: string;
+}
+
+export interface V06ModulePlan {
+  sha256: string;
+  length?: number;
+  edits?: unknown[];
+}
+
+/** Upstream ThreeRT 0.6 `files.json` (format 1) package manifest. */
+export interface ThreeRTFilesManifest {
+  format: 1;
+  name: string;
+  id?: string;
+  version?: string;
+  renderer?: ThreeRTRendererKind;
+  hybrid?: HybridRayTracingOptions;
+  entry: string;
+  html?: string;
+  resolution?: number;
+  modules?: Record<string, V06ModulePlan>;
+  files: Record<string, V06PackageFileDigest>;
+}
+
+export interface NormalizedPackageManifest {
+  schema: "threert/1" | "files/1";
+  formatVersion?: 1;
+  id?: string;
+  name: string;
+  version?: string;
+  entry: string;
+  entrySha256?: string;
+  renderer?: ThreeRTRendererKind;
+  hybrid?: HybridRayTracingOptions;
+  html?: string;
+  resolution?: number;
+  assets: PackageAssetEntry[];
+  files?: Record<string, V06PackageFileDigest>;
+  modules?: Record<string, V06ModulePlan>;
+}
+
 export interface ProjectConfig {
   id?: string;
   name?: string;
@@ -41,41 +107,221 @@ export interface ParsedPackageUrl {
   manifestUrl: string;
   host: string;
   basePath: string;
+  githubRepo?: string;
+}
+
+const VALID_GH_SEGMENT = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Parses `threert://github.com/<owner>/<repo>`, `threerts://github.com/<owner>/<repo>`,
+ * or `https://github.com/<owner>/<repo>` into `"<owner>/<repo>"`, or `null` if not a GitHub repo link.
+ */
+export function parseGitHubRepoUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim().split("#")[0]!.split("?")[0]!.replace(/\/+$/, "");
+  const sepIdx = trimmed.indexOf("://");
+  if (sepIdx <= 0) return null;
+  const scheme = trimmed.slice(0, sepIdx).toLowerCase();
+  if (scheme !== "threert" && scheme !== "threerts" && scheme !== "https" && scheme !== "http") {
+    return null;
+  }
+  let rest = trimmed.slice(sepIdx + 3);
+  if (rest.toLowerCase().startsWith("www.")) {
+    rest = rest.slice(4);
+  }
+  if (!rest.toLowerCase().startsWith(`${GITHUB_HOST}/`)) {
+    return null;
+  }
+  const parts = rest.slice(GITHUB_HOST.length + 1).replace(/^\/+|\/+$/g, "").split("/");
+  if (parts.length !== 2) return null;
+  const owner = parts[0]!;
+  const repo = parts[1]!.endsWith(".git") ? parts[1]!.slice(0, -4) : parts[1]!;
+  if (
+    !owner ||
+    !repo ||
+    owner === "." ||
+    owner === ".." ||
+    repo === "." ||
+    repo === ".." ||
+    !VALID_GH_SEGMENT.test(owner) ||
+    !VALID_GH_SEGMENT.test(repo)
+  ) {
+    return null;
+  }
+  return `${owner}/${repo}`;
 }
 
 /**
- * Resolves `threert://`, `threerts://`, `http://`, or `https://` package links into concrete HTTP(S) base and
- * `threert.json` manifest URLs, matching the native macOS & iOS client loader specification (`site/docs/index.html` §02 & §05).
+ * Resolves `threert://`, `threerts://`, `http://`, or `https://` package links (including
+ * `threert://github.com/<owner>/<repo>` deep links and v0.6 `files.json` URLs) into concrete HTTP(S) transport and
+ * manifest URLs.
  */
 export function parsePackageUrl(rawUrl: string): ParsedPackageUrl {
   const trimmed = rawUrl.trim();
+  const sepIdx = trimmed.indexOf("://");
+  const rawScheme = sepIdx > 0 ? trimmed.slice(0, sepIdx).toLowerCase() : "";
+
   let scheme: ParsedPackageUrl["scheme"];
-  let normalized: string;
-  if (trimmed.startsWith("threert://")) {
+  let rest: string;
+  if (rawScheme === "threert") {
     scheme = "threert";
-    normalized = "http://" + trimmed.slice("threert://".length);
-  } else if (trimmed.startsWith("threerts://")) {
+    rest = trimmed.slice(sepIdx + 3);
+  } else if (rawScheme === "threerts") {
     scheme = "threerts";
-    normalized = "https://" + trimmed.slice("threerts://".length);
-  } else if (trimmed.startsWith("https://")) {
+    rest = trimmed.slice(sepIdx + 3);
+  } else if (rawScheme === "https") {
     scheme = "https";
-    normalized = trimmed;
-  } else if (trimmed.startsWith("http://")) {
+    rest = trimmed.slice(sepIdx + 3);
+  } else if (rawScheme === "http") {
     scheme = "http";
-    normalized = trimmed;
+    rest = trimmed.slice(sepIdx + 3);
   } else {
-    throw new Error(`Unsupported package URL "${rawUrl}": expected threert://, threerts://, https://, or http://`);
+    throw new Error(`Unsupported package URL "${rawUrl}": expected threert, threerts, https, or http scheme`);
   }
 
-  const u = new URL(normalized);
+  const ghRepo = parseGitHubRepoUrl(trimmed);
+  if (ghRepo) {
+    const transportUrl = `${"https"}://${RAW_GITHUB_HOST}/${ghRepo}/HEAD/`;
+    const manifestUrl = `${transportUrl}threert.json`;
+    return {
+      scheme,
+      transportUrl,
+      manifestUrl,
+      host: GITHUB_HOST,
+      basePath: `/${ghRepo}/`,
+      githubRepo: ghRepo,
+    };
+  }
+
+  const hostProbe = rest.replace(/^www\./i, "").toLowerCase();
+  if ((scheme === "threert" || scheme === "threerts") && (hostProbe === GITHUB_HOST || hostProbe.startsWith(`${GITHUB_HOST}/`))) {
+    throw new Error(`Invalid GitHub project URL "${rawUrl}": expected ${scheme}://${GITHUB_HOST}/<owner>/<repo>`);
+  }
+
+  const httpProto = scheme === "threerts" || scheme === "https" ? "https" : "http";
+  const u = new URL(`${httpProto}://${rest}`);
   let pathname = u.pathname;
+  let manifestName = "threert.json";
   if (pathname.endsWith("/threert.json")) {
     pathname = pathname.slice(0, -"/threert.json".length) || "/";
+    manifestName = "threert.json";
+  } else if (pathname.endsWith("/files.json")) {
+    pathname = pathname.slice(0, -"/files.json".length) || "/";
+    manifestName = "files.json";
   }
   if (!pathname.endsWith("/")) pathname += "/";
   const transportUrl = `${u.protocol}//${u.host}${pathname}`;
-  const manifestUrl = `${transportUrl}threert.json`;
+  const manifestUrl = `${transportUrl}${manifestName}`;
   return { scheme, transportUrl, manifestUrl, host: u.host, basePath: pathname };
+}
+
+/**
+ * Validates and normalizes either a legacy `threert/1` (`threert.json` with `assets[]`) manifest or an upstream
+ * ThreeRT 0.6 `files.json` (format `1` with `renderer`, `hybrid`, `html`, `resolution`, `files`) manifest.
+ */
+export function parsePackageManifest(raw: unknown): NormalizedPackageManifest {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Package manifest must be a JSON object");
+  }
+  const m = raw as Record<string, unknown>;
+
+  if (typeof m.format === "number") {
+    if (m.format !== 1) {
+      throw new Error(`Unsupported files.json format ${m.format}: expected 1`);
+    }
+    const name = typeof m.name === "string" && m.name.trim() ? m.name : typeof m.id === "string" ? m.id : "";
+    if (!name.trim()) {
+      throw new Error("files.json name must not be empty");
+    }
+    let renderer: ThreeRTRendererKind = "webgpu";
+    if (m.renderer !== undefined) {
+      if (m.renderer !== "webgpu" && m.renderer !== "hybrid") {
+        throw new Error(`Unsupported files.json renderer "${String(m.renderer)}": expected "webgpu" or "hybrid"`);
+      }
+      renderer = m.renderer;
+    }
+    let hybrid: HybridRayTracingOptions | undefined;
+    if (m.hybrid !== undefined && m.hybrid !== null) {
+      if (typeof m.hybrid !== "object" || Array.isArray(m.hybrid)) {
+        throw new Error("files.json hybrid must be an object");
+      }
+      if (renderer !== "hybrid") {
+        throw new Error('files.json hybrid options require renderer "hybrid"');
+      }
+      hybrid = m.hybrid as HybridRayTracingOptions;
+    }
+    const entry = typeof m.entry === "string" && m.entry.trim() ? m.entry : "game.js";
+    if (!m.files || typeof m.files !== "object" || Array.isArray(m.files)) {
+      throw new Error("files.json format 1 requires a files map");
+    }
+    const files: Record<string, V06PackageFileDigest> = {};
+    for (const [relPath, info] of Object.entries(m.files as Record<string, unknown>)) {
+      if (!info || typeof info !== "object" || Array.isArray(info)) {
+        throw new Error(`files.json entry "${relPath}" must be { bytes, sha256 }`);
+      }
+      const rec = info as Record<string, unknown>;
+      if (typeof rec.bytes !== "number" || rec.bytes < 0 || typeof rec.sha256 !== "string" || !rec.sha256) {
+        throw new Error(`files.json entry "${relPath}" requires valid bytes and sha256`);
+      }
+      files[relPath] = { bytes: rec.bytes, sha256: rec.sha256 };
+    }
+    const modules =
+      m.modules && typeof m.modules === "object" && !Array.isArray(m.modules)
+        ? (m.modules as Record<string, V06ModulePlan>)
+        : undefined;
+    const cleanEntry = entry.replace(/^\.?\//, "");
+    const entrySha256 = files[cleanEntry]?.sha256 ?? files[entry]?.sha256 ?? modules?.[cleanEntry]?.sha256 ?? modules?.[entry]?.sha256;
+    const assets: PackageAssetEntry[] = Object.entries(files)
+      .filter(([p]) => p.replace(/^\.?\//, "") !== cleanEntry)
+      .map(([p, f]) => ({ path: p, size: f.bytes, sha256: f.sha256 }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+
+    return {
+      schema: "files/1",
+      formatVersion: 1,
+      id: typeof m.id === "string" ? m.id : undefined,
+      name,
+      version: typeof m.version === "string" ? m.version : undefined,
+      entry,
+      entrySha256,
+      renderer,
+      hybrid,
+      html: typeof m.html === "string" ? m.html : undefined,
+      resolution: typeof m.resolution === "number" ? m.resolution : undefined,
+      assets,
+      files,
+      modules,
+    };
+  }
+
+  const schemaTag = typeof m.format === "string" ? m.format : typeof m.schema === "string" ? m.schema : "";
+  if (schemaTag !== "threert/1") {
+    throw new Error(`Unsupported package manifest format "${schemaTag}": expected "threert/1" or files.json format 1`);
+  }
+  if (typeof m.name !== "string" || !m.name.trim()) {
+    throw new Error("threert/1 manifest name must not be empty");
+  }
+  const entry = typeof m.entry === "string" && m.entry.trim() ? m.entry : "game.js";
+  const entrySha256 =
+    typeof m.hash === "string" ? m.hash : typeof m.entrySha256 === "string" ? m.entrySha256 : undefined;
+  const rawAssets = Array.isArray(m.assets) ? m.assets : [];
+  const assets: PackageAssetEntry[] = rawAssets.map((item) => {
+    const rec = (item ?? {}) as Record<string, unknown>;
+    const path = typeof rec.path === "string" ? rec.path : "";
+    if (!path) throw new Error("threert/1 asset entry requires path");
+    const size = typeof rec.size === "number" ? rec.size : typeof rec.bytes === "number" ? rec.bytes : 0;
+    const sha256 = typeof rec.sha256 === "string" ? rec.sha256 : "";
+    return { path, size, sha256 };
+  });
+
+  return {
+    schema: "threert/1",
+    id: typeof m.id === "string" ? m.id : undefined,
+    name: m.name,
+    version: typeof m.version === "string" ? m.version : undefined,
+    entry,
+    entrySha256,
+    assets,
+  };
 }
 
 export function slugifyId(input: string): string {
@@ -152,7 +398,7 @@ export function readProjectConfig(projectDir: string): ProjectConfig {
 
 /**
  * Repairs stale `@threert/*` `compilerOptions.paths` entries in a standalone game project's `tsconfig.json` when the
- * ThreeRT SDK / macOS app location has moved (`site/docs/index.html` §04 callout).
+ * ThreeRT SDK / macOS app location has moved.
  */
 export function repairTsconfigPaths(projectDir: string, sdkRoot = REPO_ROOT): boolean {
   const tsconfigPath = join(projectDir, "tsconfig.json");

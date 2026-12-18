@@ -26,6 +26,7 @@ pub struct ShaderRef {
     /// Material function name.
     pub id: String,
     pub params: Vec<f32>,
+    #[serde(default)]
     pub textures: Vec<Option<u32>>,
 }
 
@@ -103,8 +104,9 @@ pub struct Dof {
     pub sensor_width: f32,
 }
 
-/// Pose of an animated model: clip (by name) sampled at `time` s, then the nodes the game poses itself (`nodes`).
-/// Without a clip the nodes not named stay as the file has them.
+/// Pose of an animated model: clip (by name) sampled at `time` s, the clips blended over it (`layers`), then the
+/// nodes and the morph targets the game poses itself (`nodes`, `morphs`). Without a clip the nodes not named stay as
+/// the file has them.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub struct Animation {
     #[serde(default)]
@@ -113,10 +115,50 @@ pub struct Animation {
     pub time: f32,
     #[serde(default = "yes")]
     pub r#loop: bool,
-    /// Local transforms of nodes by name, over the clip's: 4 numbers (rotation, quaternion xyzw) or 7 (translation xyz,
-    /// then the rotation). A skeleton posed by the game: aim, look, procedural steps, ragdolls.
+    /// Clips blended, in this order (a mixer's active actions in its order: `skin::Model`'s blend is three.js's, where
+    /// the order counts for rotations). `clip` above is the first of them, at weight 1. Layers of one `group` are one
+    /// blend; a later group's blend replaces an earlier one's on the properties its clips animate (`Layer::group`).
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    /// Local transforms of nodes by name (or `#` and the node's index in the file), over the clips': 4 numbers
+    /// (rotation, quaternion xyzw), 7 (translation xyz, then the rotation) or 10 (then the scale). A skeleton posed by
+    /// the game: aim, look, procedural steps, ragdolls.
     #[serde(default)]
     pub nodes: std::collections::BTreeMap<String, Vec<f32>>,
+    /// Morph target weights of nodes with a mesh that has targets, by name (or `#` and the index), over the clips':
+    /// one a target, in the file's order.
+    #[serde(default)]
+    pub morphs: std::collections::BTreeMap<String, Vec<f32>>,
+}
+
+impl Default for Animation {
+    fn default() -> Self {
+        Animation { clip: String::new(), time: 0.0, r#loop: true, layers: vec![], nodes: Default::default(), morphs: Default::default() }
+    }
+}
+
+/// A clip in a pose's blend: sampled at `time` s (held at its ends; looping where `loop`), counted by `weight`.
+///
+/// The time is a script's number as it is (a key is found by it: a mixer's time a hair before a key is before it,
+/// which a step shows). `within`: the layer counts only for the properties that one of these clips animates too (a
+/// mixer's action that was stopped while others play: three.js puts back at once what only it animated, and leaves
+/// the rest as it was until the next update).
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub clip: String,
+    #[serde(default)]
+    pub time: f64,
+    #[serde(default = "one")]
+    pub weight: f32,
+    #[serde(default)]
+    pub r#loop: bool,
+    #[serde(default)]
+    pub within: Vec<String>,
+    /// Which blend the layer is of (consecutive layers of one number: a mixer's). A later blend sets every property
+    /// its clips animate, whatever an earlier one made of it, as a mixer that updates after another writes over it;
+    /// a clip at weight 0 still counts as animating (its properties are the file's, unless another of its group has them).
+    #[serde(default)]
+    pub group: u32,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -294,12 +336,22 @@ pub struct Material {
     #[serde(default)]
     pub transparent: bool,
     pub shader: Option<ShaderRef>,
+    /// A vertex function (one registered as a material function is, its code declared `fn vf_<name>`: skin.wgsl): it
+    /// moves the vertices of a mesh of the material, in the mesh's own space, before the mesh is placed (three.js
+    /// `positionNode`). Its 32 parameter floats; it has no textures. Run again each frame it reads the clock, and
+    /// when its parameters change.
+    #[serde(default)]
+    pub vertex: Option<ShaderRef>,
     /// three.js MeshBasicMaterial: shows color x map to camera rays, lit by nothing, lighting nothing (F_UNLIT).
     #[serde(default)]
     pub unlit: bool,
     /// three.js `vertexColors`: the color is multiplied by the geometry's vertex colours (F_VCOLOR).
     #[serde(default)]
     pub vertex_colors: bool,
+    /// Its meshes carry the geometry's vertex colours for its material function to read (`vertex_color`), and the
+    /// colour is not multiplied by them (three.js `vertexColor()` in a node of a material without `vertexColors`).
+    #[serde(default)]
+    pub vertex_color_data: bool,
     /// Thin-walled glass (`MeshPhysicalMaterial` `thickness: 0` or `thinWalled: true`): dual-interface Air-Glass-Air
     /// Fresnel reflectance without refraction bending (MAT_THIN_WALLED).
     #[serde(default)]
@@ -323,12 +375,14 @@ pub struct Preset {
 
 /// The post chain's settings (`post` of a preset; post.rs says what each does). Their names and meanings follow
 /// Unreal's Post Process Volume settings as its documentation describes them, so that a scene's look can be compared
-/// with the same settings there. The presets also carry a `tonemapper` block (Unreal's Film slope / toe / shoulder /
-/// clips) for the comparison scripts in ue5/: the renderer's tone curve (`post::ToneCurve`) is fitted to the look
-/// those values give and reads none of them.
+/// with the same settings there. Of the presets' `tonemapper` block the renderer reads `type` alone (`ToneOperator`);
+/// the rest (Unreal's Film slope / toe / shoulder / clips) is for the comparison scripts in ue5/: the film
+/// rendering's tone curve (`post::ToneCurve`) is fitted to the look those values give and reads none of them.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PostPreset {
+    #[serde(default)]
+    pub tonemapper: ToneMapping,
     pub color_grading: ColorGrading,
     pub bloom: Bloom,
     /// Vignette (0 = off): natural cos^4 falloff toward the corners (`post::vignette`).
@@ -359,6 +413,33 @@ pub struct PostPreset {
     /// mapping (live renderer).
     #[serde(default)]
     pub shaders: Vec<PostShaderRef>,
+}
+
+/// `tonemapper` of a preset's post chain, as the renderer reads it.
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToneMapping {
+    #[serde(default, rename = "type")]
+    pub operator: ToneOperator,
+}
+
+/// What takes the exposed, graded picture to display values (`tonemapper.type`; post.rs `Tonemapper`, `operators`).
+/// (Their order is the live final pass's numbers for them: live.wgsl `tone_operator`.)
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToneOperator {
+    /// The film rendering the presets have: the Academy's reference rendering around the renderer's own tone curve,
+    /// with the gamut expansion and the blue correction of `colorGrading`.
+    #[default]
+    UeFilmic,
+    /// None: the picture as it is exposed, clipped at 1 by the display.
+    Linear,
+    /// The five curves three.js's renderers have, each to its definition there (`THREE.ReinhardToneMapping`,
+    /// `CineonToneMapping`, `ACESFilmicToneMapping`, `AgXToneMapping`, `NeutralToneMapping`).
+    Reinhard,
+    Cineon,
+    AcesFilmic,
+    Agx,
+    Neutral,
 }
 
 /// Camera lens flare settings (`post::lens_flare_at` and live.wgsl `post`).

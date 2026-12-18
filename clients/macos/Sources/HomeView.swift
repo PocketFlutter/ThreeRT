@@ -242,14 +242,16 @@ public struct HomeView: View {
             (cwd as NSString).appendingPathComponent(entry.entryRelativePath),
         ]
         for cand in candidates {
-            let manifest = (cand as NSString).appendingPathComponent("threert.json")
-            if fm.fileExists(atPath: manifest) {
-                session.loadURL(cand)
-                recents = recentsStore.load()
-                return
+            for fileName in ["threert.json", "files.json"] {
+                let manifest = (cand as NSString).appendingPathComponent(fileName)
+                if fm.fileExists(atPath: manifest) {
+                    session.loadURL(cand)
+                    recents = recentsStore.load()
+                    return
+                }
             }
         }
-        cliFeedback = "Pack showcase first: npm run threert -- pack \(entry.entryRelativePath)/\(entry.id).game.ts -o out/showcase/\(entry.id)"
+        cliFeedback = "Pack showcase first: npm run clients:cli -- pack \(entry.entryRelativePath)/\(entry.id).game.ts -o out/showcase/\(entry.id)"
     }
 
     private func installCLI() {

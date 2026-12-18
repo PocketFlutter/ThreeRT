@@ -2,7 +2,7 @@
 //!
 //! Connects the shared web-platform runtime (`threert-jsc`, `threert-rt`, `threert-canvas2d`, `threert-net`)
 //! directly to `threert-render`'s `World` and `LiveCore` path tracer so unmodified Three.js scenes
-//! rendered through `@threert/three` (`ThreeRTRenderer`) run natively with hardware ray tracing,
+//! rendered through `@threert/three/path` (`PathTracedRenderer`) run natively with hardware ray tracing,
 //! MetalFX / DLSS / OIDN reconstruction, and zero browser overhead.
 
 use std::cell::RefCell;
@@ -140,7 +140,7 @@ pub fn init_with_window(config: PathConfig, window: Arc<winit::window::Window>) 
     let g = gpu::Gpu::new().map_err(|e| format!("{e:#}"))?;
     let surface = g.instance.create_surface(window.clone()).map_err(|e| format!("create_surface: {e}"))?;
     let caps = surface.get_capabilities(&g.adapter);
-    let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+    let format = caps.formats.iter().copied().find(|f| !f.has_srgb_suffix()).unwrap_or(caps.formats[0]);
     let size = window.inner_size();
     let surf_cfg = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -543,6 +543,22 @@ fn js_volume_fn(c: Ctx, a: &[Value]) -> NativeResult {
     Ok(c.undefined())
 }
 
+fn js_particle_fn(c: Ctx, a: &[Value]) -> NativeResult {
+    let name = str_arg(c, a, 0);
+    let code = str_arg(c, a, 1);
+    let helpers = str_arg(c, a, 2);
+    STATE.with(|s| s.borrow_mut().world.set_particle_fn(&name, code, helpers));
+    Ok(c.undefined())
+}
+
+fn js_particle_data(c: Ctx, a: &[Value]) -> NativeResult {
+    let id = u32_arg(c, a, 0);
+    let rows = u32_arg(c, a, 1);
+    let data = f32_slice(c, a, 2, "particleData")?;
+    STATE.with(|s| s.borrow_mut().world.set_particle_data(id, rows, &data).map_err(|e| format!("{e:#}")))?;
+    Ok(c.undefined())
+}
+
 fn js_material(c: Ctx, a: &[Value]) -> NativeResult {
     let id = u32_arg(c, a, 0);
     let desc = json_arg(c, a, 1, "material")?;
@@ -818,6 +834,8 @@ pub fn install(c: Ctx, native: Value) {
         ("writeStream", js_write_stream),
         ("shader", js_shader),
         ("volumeFunction", js_volume_fn),
+        ("particleFunction", js_particle_fn),
+        ("particleData", js_particle_data),
         ("material", js_material),
         ("object", js_object),
         ("transform", js_transform),

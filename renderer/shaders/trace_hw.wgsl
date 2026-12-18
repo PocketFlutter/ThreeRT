@@ -2,7 +2,8 @@
 // mask 1, the rest mask 2 (glass among them; an instance's glass among its other sections is stepped through by its
 // row). Every query forces opacity and a cutout's hit is confirmed by `alpha_pass`, but for a ray that goes by the
 // cutouts' maps (cutout.rs): the sections that have maps are not flagged opaque, and that ray is handed their
-// triangles one by one. instance_custom_data holds the instance's record.
+// triangles one by one; where it meets a cutout the maps do not know, it goes on as a ray that asks the alpha.
+// instance_custom_data holds the instance's record.
 @if(hwrt) @group(0) @binding(19) var acc: acceleration_structure;
 
 @if(hwrt) fn trace(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mode: u32) -> Hit {
@@ -25,8 +26,15 @@
     @if(!cutout_lite) if (mode == TRACE_ANY_OPAQUE && !solid && has(F_MASKED)) {
         map_hole = false;
         let h = trace_opaque(o, d, tmax_in, mask, true, true);
-        if (h.tri == 0xffffffffu && map_hole) { shadow_hole = true; }
-        return h;
+        if (h.tri == 0xffffffffu) {
+            if (map_hole) { shadow_hole = true; }
+            return h;
+        }
+        // What stopped it is there, by its kind or by its map: but for a cutout the maps do not know (`cutout_run`:
+        // its alpha is a function's, or its material or its triangles are others than the maps were made of). A map
+        // that does not know says nothing of what is there, so that cutout's alpha is asked: the ray starts again
+        // as one that asks every cutout it meets (below). The rays that meet such a cutout pay for it, no other.
+        if (is_proc(h) || !cutout_hit(h) || cutout_run(h) != 0u) { return h; }
     }
     // Alpha-cutout triangles: every query forces opacity, and a cutout hit that fails its alpha test is stepped
     // through. The ray query's own candidate loop (non-opaque traversal) lost hits on Metal: ~0.1 % of rays near
@@ -84,8 +92,8 @@
 
 // The closest (or with `any`, the first found) hit, every triangle opaque; or, `by_maps`, the triangles of the
 // cutouts that have maps (their geometries are not flagged opaque: gpu.rs) each asked of its map where the ray meets
-// it and passed where the map says a hole (`map_hole`): a section without maps is flagged opaque and stops the ray,
-// as every cutout stopped such a ray before there were maps.
+// it and passed where the map says a hole (`map_hole`): a section without maps is flagged opaque and is this
+// query's hit where the ray meets it, which its caller then asks the alpha of (`trace`).
 @if(hwrt) var<private> map_hole: bool;
 @if(hwrt) fn trace_opaque(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mask: u32, any: bool, by_maps: bool) -> Hit {
     hit_row = NO_ROW;
@@ -100,8 +108,11 @@
     } else {
         // Procedural boxes come up as candidates although the query forces opacity (that applies to triangles; checked
         // on Metal: one AABB candidate loop is deterministic run to run, unlike cutout-triangle candidates). Each one's
-        // geometry function answers up to the closest hit so far; the last hit generated is the committed one unless a
-        // triangle committed after it.
+        // geometry function answers up to the nearest hit generated so far, `near`: the loop's own record, since what
+        // a query has committed is not to be asked while it runs (Vulkan's answer is "none" until it is over). So the
+        // last hit generated is the nearest generated one, and it is the committed one unless a triangle is nearer
+        // (a hit generated beyond a triangle the query committed meanwhile is not taken by the query).
+        var near = tmax_in;
         while (rayQueryProceed(&rq)) {
             let c = rayQueryGetCandidateIntersection(&rq);
             if (c.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
@@ -114,14 +125,13 @@
                 continue;
             }
             if (c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
-            let cur = rayQueryGetCommittedIntersection(&rq);
-            let tmax = select(tmax_in, cur.t, cur.kind != RAY_QUERY_INTERSECTION_NONE);
-            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), 0.0, tmax);
+            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), 0.0, near);
             // (naga: the hit distance as its own value, not `g.t`, which it scopes wrongly for the ray-query statement.)
             let gt = g.t;
             if (gt >= 0.0) {
                 pg = g;
                 pprim = c.primitive_index;
+                near = gt;
                 rayQueryGenerateIntersection(&rq, gt);
             }
         }
@@ -145,6 +155,9 @@
 @if(hwrt) const NO_ROW: u32 = 0xffffffffu;
 // Whether that hit is an alpha-cutout's: its row says.
 @if(hwrt) fn cutout_hit(h: Hit) -> bool { return hit_row != NO_ROW && (hit_row & ROW_CUTOUT) != 0u; }
+// Where the maps of that hit's section begin, plus one (its row's last word, bindings.wgsl `cutout_mapped`); 0: the
+// maps do not know the section. Of a hit that is a cutout's.
+@if(hwrt) fn cutout_run(h: Hit) -> u32 { return row_word(instance_at(h.inst).info.w, h.part, 3u) >> 1u; }
 
 // The triangle of a hit of the instance at record `inst`. The geometry is a section of its mesh, and its row has
 // where the section's triangles start (the first section starts where the mesh does); the row's class is read where

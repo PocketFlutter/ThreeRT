@@ -1,0 +1,36 @@
+import {sessionBoot} from './launch.ts';
+import {initialRasterQuality} from './policy.ts';
+import {installForward} from '../../raster/js/forward.ts';
+import {hudUpdater} from './handheld.ts';
+import {installRuntime,installThreeRTCapabilities} from '../../runtime/js/index.ts';
+import {installWebGPU} from '../../webgpu/js/webgpu.ts';
+import {installRaster} from '../../raster/js/index.ts';
+
+installRuntime();
+installWebGPU();
+const rt=installThreeRTCapabilities();
+rt.setPlatform('android');
+rt.extensions.register({id:'handheld',slot:'custom',hooks:{hudUpdater}});
+rt.setComputeCapabilities({backend:'webgpu-compute',workers:1});
+const g=globalThis as any;
+g.__threeRTAttributeBudget=(renderer:any,attributeBudget:(s:any,c:any)=>boolean)=>{
+  const report=sessionBoot.diagnostic?(s:any)=>g.__androidPost?.(JSON.stringify({type:'diagnostic',...s})):undefined;
+  installForward(renderer,{preset:'rapid',attributeBudget,report});
+};
+g.__threeRTRaster=(renderer:any,quality?:'standard'|'performance')=>{
+  const b=sessionBoot;
+  if(b.tune==='stock'||b.tune==='bridge')return renderer;
+  const report=b.diagnostic?(s:any)=>g.__androidPost?.(JSON.stringify({type:'diagnostic',...s})):undefined;
+  return installRaster(renderer,{quality:initialRasterQuality(b,quality),report});
+};
+rt.registerRenderer({
+  descriptor:{
+    id:'raster',paradigm:'raster',priority:80,installed:true,
+    features:['tsl','compute','custom-postfx','native-scene'],
+    label:'ThreeRT Raster'
+  },
+  create(options?:Record<string,unknown>){
+    if(!g.THREE)throw Error('A Three.js scene is required');
+    return new g.THREE.WebGPURenderer({canvas:g.__threertGpuCanvas,...options});
+  }
+});

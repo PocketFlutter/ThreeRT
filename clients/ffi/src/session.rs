@@ -148,7 +148,7 @@ impl MetalSurfaceState {
             .formats
             .iter()
             .copied()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| anyhow!("no supported surface texture format"))?;
         let sw = width.max(1);
@@ -359,7 +359,7 @@ impl MetalSurfaceState {
         let blit = &self.blit;
         let blit_bg = &self.blit_bg;
         let mut tex_slot = tex;
-        core.render_present_paced(spp, None, |e, _out, _interp| {
+        core.render_present(spp, |e, _out, _interp| {
             if let Some(t) = tex_slot.take() {
                 let view = t.texture.create_view(&Default::default());
                 let mut rp = e.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -761,7 +761,7 @@ impl ClientSession {
         if let Some(surf) = self.surface.as_mut() {
             surf.render_and_present(core, self.spp)?;
         } else {
-            core.render_present_paced(self.spp, None, |_, _, _| {});
+            core.render_present(self.spp, |_, _, _| {});
         }
 
         core.govern_resolution(self.fps);

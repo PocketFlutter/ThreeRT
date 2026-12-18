@@ -1,67 +1,59 @@
 # ThreeRT Apple Clients & CLI Open-Source Completion Audit
 
-Upstream [`meshy-dev/ThreeRT`](https://github.com/meshy-dev/ThreeRT) open-sourced the core path-tracing renderer (`renderer/`), native WebGPU runtime (`runtime/`, `webgpu/`), console renderer (`console/`), and TypeScript SDK packages (`@threert/scene`, `@threert/gameplay`, `@threert/voxel`, `@threert/three`), while keeping the native macOS client, native iOS client, and bundled `threert` developer CLI closed-source (`README.md`: *"The clients for macOS and iOS are free to use and closed source"*).
+Upstream [`meshy-dev/ThreeRT`](https://github.com/meshy-dev/ThreeRT) originally open-sourced the core path-tracing renderer (`renderer/`), native WebGPU runtime (`runtime/`, `webgpu/`), console renderer (`console/`), and TypeScript SDK packages (`@threert/scene`, `@threert/gameplay`, `@threert/voxel`, `@threert/three`), while keeping the native macOS/iOS apps and `threert` CLI closed-source.
 
-This repository (`PocketFlutter/ThreeRT`) completes those missing Apple-platform components under the MIT license and verifies them end-to-end alongside upstream's official CI suite on GitHub Actions.
+`PocketFlutter/ThreeRT` implemented an open-source MIT `LiveCore` path-tracing Apple developer stack under `clients/` (`clients/cli`, `clients/ffi`, `clients/macos`, `clients/ios`) and `tools/package-apple.ts`, and has now synchronized cleanly with upstream `meshy-dev/ThreeRT@d50efbb` and latest `upstream/main` (`7c92cf7`).
 
 ---
 
-## 1. Upstream Specification Reconstructed from First-Party Docs & Code
+## 0. Upstream `d50efbb`+ Synchronization Status & Coexistence Boundaries
 
-From `site/docs/index.html`, `site/download/index.html`, `site/README.md`, `site/tools/build.ts`, `docs/RUNTIME.md`, `tools/bundle-game.ts`, and `packages/gameplay/src/node-host.ts`, the Apple client ecosystem consists of four tightly coupled layers:
+### 0.1 Synchronized Upstream Capabilities (`d50efbb` .. `7c92cf7`)
+- **Three.js r187 Hybrid Ray Tracing**: `@threert/three/hybrid` (`enableHybridRayTracing`, `createHybridPass`, `rayTracingOptions`), `@threert/three/tsl`, `@threert/three/nodes`, and `@threert/three/path` (`PathTracedRenderer`).
+- **`wgpu 31` & Shared `gpu/` Workspace**: Unified `gpu/crates/{core,reconstruction,rt-scene}` crates, fused live post/denoiser passes (`layout::FUSED`), volumetric/height fog, MetalFX temporal denoiser & frame interpolator (`gpu/crates/reconstruction/src/metalfx.m` with `TARGET_OS_SIMULATOR` guard), and Mesa Lavapipe Vulkan ray-query CI verification.
+- **ThreeRT 0.6 Official Clients & `files.json` (format 1)**: Upstream open-sourced its Three.js r187 WebGPU/Hybrid project packager and player shells (`cli/`, `macos/`, `iphone/`, `windows/`) alongside the `files.json` (`format: 1`) manifest and `threert://github.com/<owner>/<repo>` deep-link specification (`docs/PROJECTS.md`).
 
-### 1.1 `threert` Developer CLI (`clients/cli`)
-Previously shipped inside `ThreeRT.app/Contents/Resources/cli` and linked into `/usr/local/bin/threert` or `~/.local/bin/threert` via **Install `threert`** in the macOS library window:
+### 0.2 Coexistence Boundaries: `clients/` vs. Upstream `cli/`, `macos/`, `iphone/`, `windows/`
+
+Both stacks coexist non-destructively in this repository with distinct runtime targets and zero namespace collisions:
+
+| Layer | Upstream Official ThreeRT 0.6 (`cli/`, `macos/`, `iphone/`, `windows/`) | Fork `LiveCore` Apple Stack (`clients/`, `tools/package-apple.ts`) |
+| :--- | :--- | :--- |
+| **Primary Engine** | JavaScriptCore + DOM/WebLayer (`WKWebView` / `WebView2`) + Three.js r187 `WebGPURenderer` (`webgpu` / `hybrid` / `raster` via `android/native`) | Rust `threert-render` full path-tracing `LiveCore` + `GameSession` (`JavaScriptCore` on macOS, JIT-free `rquickjs` on iOS) via C-ABI `threert-client-ffi` (`wgpu 31`) |
+| **CLI Entry & Workspace** | `cli/` (`@threert/cli`, `node cli/threert.ts` / `npm run cli`): `init`, `dev android\|ios`, `build`, `package` -> `.threert/package/files.json` | `clients/cli/` (`@threert/clients-cli`, `node clients/cli/src/cli.ts` / `npm run clients:cli`): `create`, `dev`, `check`, `pack`, and live session RPC (`state`, `event`, `click`, `key`, `shot`) |
+| **Package Formats** | ThreeRT 0.6 `files.json` (`format: 1`, `renderer: "webgpu" \| "hybrid"`, `hybrid`, `html`, `resolution`, `modules`, `files`) + GitHub root `threert.json` (`package` URL) | Dual-format: legacy `threert/1` (`threert.json` with `assets[]`) **and** ThreeRT 0.6 `files.json` (`format: 1`) + GitHub root `threert.json` redirect |
+| **Deep Links** | `threert://github.com/<owner>/<repo>` -> `raw.githubusercontent.com/<owner>/<repo>/HEAD/threert.json` | `threert://github.com/<owner>/<repo>`, `threert://<host>:<port>`, `threerts://...`, `http(s)://...`, and local directories / `threert.json` / `files.json` |
+| **CI Gates** | `ts`, `renderer`, `lavapipe`, `gpu-*`, `voxel`, `physics`, `wasm`, `web`, `webgpu`, `webgpu-linux`, `windows-client.yml` | `clients-apple` job on `macos-latest` (Node 24, `clients/cli` typecheck + tests, `tools/package-apple.ts --dry-run`, `clients/ffi` on `aarch64-apple-darwin` / `aarch64-apple-ios` / `aarch64-apple-ios-sim`, and `ThreeRT.app` / `ThreeRT-iOS.app` Xcode builds & tests) |
+
+---
+
+## 1. `clients/` Architecture & Dual-Format Specification
+
+### 1.1 Developer CLI (`clients/cli` — `@threert/clients-cli`)
 
 | Command | Specification |
 | :--- | :--- |
-| `threert create <dir>` | Scaffolds a new ThreeRT project (`package.json`, `tsconfig.json`, `threert.config.json`, interactive `game.ts`, `AGENTS.md`, `CLAUDE.md`) and repairs stale SDK paths in `tsconfig.json`. |
-| `threert check [entry]` | Bundles the scene/game with esbuild, repairs `tsconfig.json` if needed, runs `setup()` and 3 deterministic frames headlessly against an inspecting `Engine`, and reports scene counts (objects, meshes, lights, cameras, materials, geometries, textures), handlers, mapped keys, and referenced/missing asset files. |
-| `threert dev [entry]` | Starts the live-reload HTTP + SSE/WebSocket dev server (default port `8790`), serves the `threert/1` package (`threert.json`, `game.js`, `game.mjs`, `index.html`, `web.js`, `presets/`, `assets/`), prints `Local`, `iPhone` (`threert://<lan-ip>:<port>`) + terminal QR code, and `Web` (`http://<lan-ip>:<port>/` Three.js fallback), relays client `console.*` logs to the terminal, and auto-opens `ThreeRT.app` on macOS when installed. |
-| `threert pack [entry]` | Emits a self-contained static `threert/1` package directory (`dist/`: `threert.json`, `game.js`, `game.mjs`, `index.html`, `web.js`, `presets/`, `assets/` with byte sizes and SHA-256 digests) ready for any static host and `threerts://` / `https://` client playback. |
-| `threert shot` / `click` / `key` / `event` / `state` | Terminal control bridge talking to an active `threert dev` / native live session (`/__threert/rpc`) to drive events, inspect committed game state, or capture a settled PNG frame. |
+| `npm run clients:cli -- create <dir>` | Scaffolds a ThreeRT `@threert/scene` + `@threert/gameplay` project (`package.json`, `tsconfig.json`, `threert.config.json`, `game.ts`) and repairs stale SDK paths in `tsconfig.json`. |
+| `npm run clients:cli -- check [entry]` | Bundles the scene/game with esbuild, runs `setup()` and 3 deterministic frames headlessly against an inspecting `Engine`, and reports scene counts, handlers, mapped keys, and referenced/missing assets. |
+| `npm run clients:cli -- dev [entry]` | Starts the live-reload HTTP + SSE dev server (default port `8790`), serves the `threert/1` package, prints `Local`, `iPhone` (`threert://<lan-ip>:<port>`) + terminal QR code, and `Web` fallback. |
+| `npm run clients:cli -- pack [entry]` | Emits a self-contained static `threert/1` package directory (`threert.json`, `game.js`, `game.mjs`, `index.html`, `web.js`, `presets/`, `assets/` with byte sizes and SHA-256 digests). |
+| `npm run clients:cli -- shot\|click\|key\|event\|state` | Terminal RPC control bridge talking to an active `dev` session (`/__threert/rpc`) to drive events, inspect state, or capture a PNG preview. |
 
-### 1.2 `threert.json` (`format: "threert/1"`) Package Contract
-Documented in `site/docs/index.html` §05 and verified by `site/tools/build.ts`:
-- `format`: `"threert/1"`
-- `id`: lowercase slug (`[a-z0-9-]+`)
-- `name`: human-readable title
-- `version`: semantic version (`x.y.z`)
-- `hash`: SHA-256 hex prefix / digest of `game.js` (content-addressed cache key for native clients)
-- `entry`: `"game.js"` (self-contained IIFE bundle calling `installNodeHost(...)`)
-- `module`: `"game.mjs"` (ES module entry importing `@threert/scene` and `@threert/gameplay`)
-- `web`: `"index.html"` (Three.js browser fallback page loading `web.js`)
-- `minClient`: `"0.1.0"`
-- `assets`: manifest of package-scoped asset files (`path`, `size`, `sha256`), fetched on demand and verified by native clients
+### 1.2 Dual Package Manifest Contract (`threert/1` + ThreeRT 0.6 `files.json` format `1`)
 
-### 1.3 Native Engine Rust FFI & iOS Target Gaps (`clients/ffi`, `renderer/`, `runtime/`)
-- **macOS (`aarch64-apple-darwin`)**: `renderer` compiles with `wgpu` Metal backend, Apple `JavaScriptCore` (`renderer/src/jsc_host.rs`), and `MetalFX` (`renderer/src/live/metalfx.rs` + `metalfx.m`).
-- **iOS (`aarch64-apple-ios`, `aarch64-apple-ios-sim`)**:
-  - `renderer/src/lib.rs` gates `jsc_host` to `target_os = "macos"` and uses `rquickjs` (`QuickJS`, JIT-free, App Store compliant) on non-macOS targets.
-  - `renderer/build.rs` and `renderer/src/live/metalfx.rs` currently check `CARGO_CFG_TARGET_OS == "macos"` for Objective-C MetalFX compilation; iOS 17+ supports `MetalFX.framework` on device (`aarch64-apple-ios`) and requires clean simulator target guarding (`aarch64-apple-ios-sim`).
-  - `runtime/crates/canvas2d-core/Cargo.toml` gates CoreGraphics/CoreText/ImageIO to `cfg(target_os = "macos")` (falling back cleanly to pure-Rust `tiny-skia` + `cosmic-text` on iOS, or sharing Apple CoreGraphics).
-  - `clients/ffi` (`threert-client-ffi`): C-ABI static/cdylib crate exposing lifecycle (`threert_client_create`, `threert_client_resize`, `threert_client_load_bundle`, `threert_client_load_package_url`, `threert_client_frame`, `threert_client_pointer`, `threert_client_key`, `threert_client_event`, `threert_client_hud_json`, `threert_client_state_json`, `threert_client_snapshot_png`, `threert_client_destroy`) over a `CAMetalLayer` pointer (`raw_window_handle::AppKitWindowHandle` / `UiKitWindowHandle` / `CoreAnimationLayer`).
+`clients/ffi/src/package.rs`, `clients/cli/src/manifest.ts`, `clients/macos/Sources/PackageModels.swift`, and `clients/ios/Sources/PackageModels.swift` all validate and normalize both package formats:
 
-### 1.4 Native macOS Client (`clients/macos` — `ThreeRT.app`)
-- Target: macOS 14.0+ (`arm64` Apple Silicon), SwiftPM / Xcode project building `ThreeRT.app`.
-- Features:
-  - **Library Window**: Discovers running local `threert dev` servers (`127.0.0.1:8790` + Bonjour/LAN probe), lists recent games, renders built-in Showcase cards (`showcase/cases.json`), opens `threert://`, `threerts://`, and `https://` package URLs, and provides **Develop → Install `threert` CLI** (`/usr/local/bin/threert` or `~/.local/bin/threert`).
-  - **Metal Path-Tracing Viewport**: `CAMetalLayer`-backed `NSView` driving `threert-client-ffi` at display refresh rate, drag-to-orbit, right-drag + `WASD` fly, scroll/pinch zoom, click-to-play raycast picking, HUD overlay (`@threert/gameplay` `HudState`), live-reload SSE/WS listener, and rendering settings (preset, resolution scale, MetalFX / temporal upscaler).
+1. **Legacy `threert/1` (`threert.json`)**:
+   - `schema` / `format`: `"threert/1"`, `name`, `id`, `version`, `entry` (`"game.js"`), `hash` / `entrySha256`, `assets: [{ path, size|bytes, sha256 }]`, `eventsPath`.
+2. **Upstream ThreeRT 0.6 `files.json` (`format: 1`)**:
+   - `format`: `1`, `name`, `id`, `version`, `renderer`: `"webgpu" | "hybrid"`, `hybrid`: `{ quality, effects, raySampling, denoiser, upscaler, renderScale, reflectionMode, reflectionSamples, reflectionBounces, maxTransparentLayers, maxTransmissionCrossings, ambientOcclusion, reflections, globalIllumination }`, `entry`, `html`, `resolution`, `modules`, and `files: { [path]: { bytes, sha256 } }`.
+3. **GitHub Deep Links (`threert://github.com/<owner>/<repo>`)**:
+   - Resolves to `https://raw.githubusercontent.com/<owner>/<repo>/HEAD/threert.json` and follows the project's published `package` URL to its `files.json` (format `1`), verifying every downloaded file against its pinned SHA-256 digest.
 
-### 1.5 Native iOS Client (`clients/ios` — `ThreeRT-iOS.app`)
-- Target: iOS 17.0+ (`arm64` iPhone & iPad + iOS Simulator `arm64`), SwiftUI + UIKit `CAMetalLayer` host.
-- Features:
-  - **Home & QR Scanner**: Built-in `AVCaptureSession` QR scanner + `threert://` / `threerts://` custom URL scheme registration (`CFBundleURLTypes`), recent servers/packages, and built-in Showcase scenes.
-  - **Touch Viewport**: `CAMetalLayer` `UIView` driving `threert-client-ffi`, 1-finger orbit, 2-finger pan, pinch zoom, single-tap `click` handler dispatch, HUD overlay, and automatic live reload on every `threert dev` save.
+### 1.3 Shared Rust C-ABI Bridge (`clients/ffi` on `wgpu 31`)
+- Linked directly against `threert-render` (`renderer/`) and `wgpu 31` (`gpu/crates/*` + `renderer/third_party/wgpu*`).
+- Preserves `#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))] pub mod view;` in `renderer/src/lib.rs` and `TARGET_OS_SIMULATOR` MetalFX guards in `gpu/crates/reconstruction/src/metalfx.m` so `aarch64-apple-darwin`, `aarch64-apple-ios`, and `aarch64-apple-ios-sim` all compile cleanly without mutating `renderer/Cargo.lock`.
 
----
-
-## 2. Multi-Wave Implementation & CI Verification Roadmap
-
-| Wave | Scope | Deliverables & GitHub Actions Gates |
-| :--- | :--- | :--- |
-| **W1** | Fork baseline, Apple gap audit, `threert` CLI (`create`, `check`, `dev`, `pack`, RPC control) & CI Apple preflight | `docs/APPLE_CLIENTS_AUDIT.md`, `clients/cli/**`, root `package.json` typecheck/test wiring, `.github/workflows/ci.yml` (`clients-apple` job + official suite trigger on `PocketFlutter/ThreeRT`). |
-| **W2** | Rust `clients/ffi` C-ABI engine bridge + iOS (`aarch64-apple-ios`, `aarch64-apple-ios-sim`) & macOS (`aarch64-apple-darwin`) compilation | `clients/ffi/**` (`Cargo.toml`, `include/threert_client.h`, `src/lib.rs`), iOS target fixes in `renderer/` & `runtime/`, Rust FFI headless + package-loader unit tests, GitHub Actions `macos-latest` cross-compile gate for all 3 Apple Rust targets. |
-| **W3** | Native macOS client (`clients/macos` — `ThreeRT.app`) — **Completed** | SwiftUI + AppKit `CAMetalLayer` app linked against `libthreert_client_ffi.a`, URL scheme (`threert://`, `threerts://`), Library + local dev discovery + CLI installer + Metal viewport + HUD, `xcodebuild test` gate in GitHub Actions. |
-| **W4** | Native iOS client (`clients/ios` — `ThreeRT-iOS.app`) — **Completed** | SwiftUI + UIKit `CAMetalLayer` app for iOS 17+ (device & simulator), QR scanner, URL scheme, multi-touch gestures, live reload, `xcodebuild` iOS Simulator build & test gate in GitHub Actions. |
-| **W5** | End-to-end Showcase & CLI -> macOS/iOS integration tests, packaging scripts, and full green GitHub Actions closure — **Completed** | Automated `threert pack` + `threert dev` RPC integration tests (`clients/cli/test/e2e-showcase.test.ts`), Showcase `threert/1` & DMG/app packaging script (`tools/package-apple.ts`), README & docs update, 100% green official + Apple CI jobs on `PocketFlutter/ThreeRT`. |
+### 1.4 Native macOS & iOS Clients (`clients/macos`, `clients/ios`)
+- **`clients/macos` (`ThreeRT.app`)**: macOS 14.0+ (`arm64`), SwiftUI + AppKit `CAMetalLayer` viewport over `libthreert_client_ffi.a`, local `dev` server scanner, Showcase launcher, dual-format manifest & `threert://github.com/<owner>/<repo>` URL parser, and CLI wrapper installer.
+- **`clients/ios` (`ThreeRT-iOS.app`)**: iOS 17.0+ (`arm64` device & simulator), SwiftUI + UIKit `CAMetalLayer` viewport over `libthreert_client_ffi.a`, QR scanner, multi-touch orbit/pan/zoom/tap gestures, and dual-format manifest & GitHub deep-link support.

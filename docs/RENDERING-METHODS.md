@@ -1,27 +1,28 @@
-# Renderers: Path Tracer (`path`), WebGPU (`webgpu`), and native scene-graph renderers
+# Path tracing, WebGPU, hybrid rendering and native scene-graph renderers
 
-> Status: active (2026-11-28). Both the `path` renderer (`renderer/`) and the `webgpu` renderer
-> (`runtime/` + `webgpu/`, built via `node tools/build.ts --renderer webgpu`, gated by
-> `node tools/check-webgpu-gate.ts`) live in this repository on **macOS (Metal)** and **Linux
-> (Vulkan + WebKitGTK JavaScriptCore + pure-Rust `tiny-skia`/`cosmic-text`/`image`)**. `webgpu`
-> runs three.js r187's `WebGPURenderer` natively on PocketJS's JavaScriptCore guest
-> (`pocket-nexus/pocketjs#773`, `#774`, `#775`), originally proven in
-> `pocket-nexus/pocket-agents-island#28`, `#29`. Windows support remains planned.
-> A native renderer for three.js's scene graph runs, experimentally, on a **PlayStation 3** (2026-12-02).
-> It is built in PocketJS, not in this repository: [Native scene-graph renderers](#native-scene-graph-renderers).
+Desktop builds select `path`, `webgpu`, or the experimental [`hybrid` renderer](../webgpu/HYBRID.md). Windows x64 has a development host for all three, with offline file loading. Android uses [`raster`](../raster/README.md). These builds share the native guest runtime and [wgpu 31 services](../gpu/README.md). The [console ports](../console/README.md) use PocketJS and hardware-specific graphics APIs.
 
-ThreeRT is one engine and one runtime with **two renderers** in this repository, chosen per project and
-per build. They differ in what they keep of three.js: `path` keeps its scene API and replaces the renderer;
-`webgpu` keeps three.js and its renderer and replaces the browser. A third way, for hardware with neither ray
-tracing nor WebGPU, keeps three.js's scene graph and replaces its renderer
-([below](#native-scene-graph-renderers)).
+## Android native rasterization
 
-| | **`path`** (Path Tracer) | **`webgpu`** (WebGPU rasterization on macOS and Linux) |
+The [Android host](../android/README.md) accepts a three.js scene, including its own cameras, object identities, animations and TSL materials. This follows the ownership model of the path tracer. The JavaScript guest authors a scene, while the native renderer owns its GPU representation. Rasterization is the only graphics mode in the Android library.
+
+1. A revision-specific r187 adapter walks the object graph and transfers changed scene slots. The Rust world computes visible items, camera-space depths and order. Custom culling, material callbacks and authored ordering remain observable.
+2. For compatible opaque geometry the optional mobile program packs positions, normals and remapped indices once. Rust streams transforms and lighting parameters and merges adjacent instances. The shader uses material functions generated from TSL. Other materials keep the r187 TSL graph, including instancing, deformation and custom nodes.
+3. The r187 frontend still plans passes and updates nodes. Rust consumes the resulting ordered draw packets, resolves resource handles and suppresses redundant state changes. Both kinds of programs render into the same wgpu pass. A native surface presents through Vulkan.
+4. Adaptive play uses measured CPU work, delayed GPU timestamps and presentation deadlines. A fixed-size benchmark and a separate development-only publisher reference are available for comparisons. See [sampling and controls](../android/bench/USAGE.md).
+
+The desktop `webgpu` build stays independent of both native scene renderers. Run `node tools/check-webgpu-gate.ts` to check the desktop dependency boundary.
+
+## Desktop renderer selection
+
+`--renderer hybrid` opts the WebGPU sample into native ray queries. Three.js r187 rasterizes the primary view and executes TSL. A normal, ID and depth pass feeds a compute pass on the same device. It supplies per-light shadows, ambient occlusion, diffuse bounce lighting and up to two reflection segments. An optional temporal filter uses camera and instance motion. FSR and optional native reconstruction providers process HDR before the final display transform. The `--entry app.ts` build adapts direct WebGPURenderer calls on the main canvas. The [pass API and compatibility limits](../webgpu/HYBRID.md) describe the supported views and hardware. The ordinary WebGPU build keeps its dependency and binary-size checks.
+
+| | **`path`** (Path Tracer) | **`webgpu`** (WebGPU rasterization on macOS, Linux and the Windows development host) |
 |---|---|---|
-| Keeps of three.js | unmodified `three.js` scene graph + loaders/addons via `@threert/three` (`ThreeRTRenderer`), **or** `@threert/scene` | three.js and its `WebGPURenderer`, unchanged |
+| Keeps of three.js | unmodified `three.js` scene graph + loaders/addons via `@threert/three/path` (`PathTracedRenderer`), **or** `@threert/scene` | three.js and its `WebGPURenderer`, unchanged |
 | Replaces | three.js's raster renderer (`WebGLRenderer` / `WebGPURenderer`) | the browser |
 | What draws | ThreeRT's wgpu compute path tracer: hardware ray queries, OIDN, DLSS / MetalFX, the physical sky, equirectangular HDRI MIS, and post chain | three.js r187's own `WebGPURenderer`, running natively: `navigator.gpu` implemented over wgpu inside the engine's JavaScript guest |
-| Scene code | plain `three.js` (`GLTFLoader`, `HDRLoader`, `OrbitControls`, `SkinnedMesh`, `InstancedMesh`) with `ThreeRTRenderer`, or `@threert/scene` | plain `three.js` + TSL node materials |
+| Scene code | plain `three.js` (`GLTFLoader`, `HDRLoader`, `OrbitControls`, `SkinnedMesh`, `InstancedMesh`) with `PathTracedRenderer`, or `@threert/scene` | plain `three.js` + TSL node materials |
 | GPU | ray-tracing hardware (Apple M-series, RTX, RDNA2+) | any GPU wgpu supports (Metal, Vulkan, D3D12) |
 | Interface | the game HUD (`docs/RUNTIME.md` "HUD") | PocketJS (Solid JSX + Tailwind) drawn by PocketJS's wgpu renderer over the 3D frame |
 | Footprint | the ThreeRT clients | 9.9 MB installed, 4.5 MB to download (Pocket Island desktop app, measured below) |
@@ -56,7 +57,7 @@ at a fraction of a browser's size and power:
 ```text
 renderer/                      threert-render        (path tracer crate: BVH, kernels, HDRI/sky baker, LiveCore;
                                                      its scripts' 2D canvas and HUD draw with threert-canvas2d-core)
-packages/three/                @threert/three        (`ThreeRTRenderer` layer for vanilla Three.js scene graphs +
+packages/three/                @threert/three        (`PathTracedRenderer` layer for vanilla Three.js scene graphs +
                                                       `PMREMGenerator`, `ThreeRTSkyAtmosphere`, `ThreeRTVolume`)
 path/                          threert-path          JavaScriptCore host bridging `runtime/` + `LiveCore` zero-copy
                                path/js/              JS path-tracer runtime entrypoint (`__engine`, `blob:`/`fetch`)
@@ -192,8 +193,8 @@ Renderer backends (`path`, `webgpu`, and console scene-graph renderers `rsx`, `g
 
 ## Open questions
 
-- **The guest on Windows.** Linux uses JavaScriptCore from WebKitGTK. The Windows port still needs
-  a JIT-capable guest for the JavaScript work that three.js's `WebGPURenderer` does each frame.
+- **Windows distribution.** The WebGPU development host loads JavaScriptCore from a pinned WebKit build.
+  Packaging and servicing that runtime for production Windows apps remain open.
 - **TSL coverage.** `webgpu` runs three.js `WebGPURenderer` as written; materials that rely on
   `onBeforeCompile` or GLSL `ShaderMaterial` need TSL equivalents (Pocket Island's port is the worked
   example).

@@ -54,7 +54,7 @@ fn glass_pane_surface(o: vec3<f32>, d: vec3<f32>, h: Hit, m: Material, width: f3
     let oi = object_of(a);
     var base = m.base_color.rgb;
     if (has(F_TINT)) { base *= obj_tint(oi); }
-    if (has(F_VCOLOR) && m.uv.w > 0.0) { base *= vcolor(h.tri, h.u, h.v); }
+    if (has(F_VCOLOR) && m.uv.w == 1.0) { base *= vcolor(h.tri, h.u, h.v); }
     var rough = m.params.y;
     var metal = m.params.x;
     var trans = clamp(m.layer.x, 0.0, 1.0);
@@ -843,6 +843,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var albedo = vec3<f32>(0.0);
     var normal = vec3<f32>(0.0);
     var anim = false;
+    var changed = 0.0;
     var e0 = vec3<f32>(0.0); // emission / sky seen directly (camera ray): the live denoiser leaves it unfiltered
     // Diffuse / specular split at the first hit: specular direct light, the specular share of the first BSDF sample
     // (everything gathered after it scales the same way), radiance before it, roughness, reflection hit distance.
@@ -967,7 +968,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let tr = max(exp(-od), 1.0 - P.fog_color.w);
             // Interleaved over 8x4 tiles (one SIMD group each, so skipped tiles really idle), rotating per sample:
             // a quarter of the pixels at 4x weight; the low-frequency fog converges in the accumulation.
-            if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0 && (((gid.x >> 3u) + 2u * (gid.y >> 2u) + pcg(P.size.z)) & VOL_RATE_MASK) == 0u) {
+            // (Not where the live frame keeps this light in a volume of its own, `fog_apart`: it is the air's, before
+            // the sky as before a wall, and no surface's albedo is taken out of it.)
+            if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0 && !fog_apart() && (((gid.x >> 3u) + 2u * (gid.y >> 2u) + pcg(P.size.z)) & VOL_RATE_MASK) == 0u) {
                 // Firefly clamp: a fog point next to a bright sign is rare and huge; haze is a few nits.
                 var fs = f32(VOL_RATE_MASK + 1u) * fog_scatter(o, d, t0, max(tv, t0), trv, rng_dim(D_FOG));
                 let fl = luminance(fs);
@@ -1066,6 +1069,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             albedo = select(s.base, s.emissive / max(max(s.emissive.r, max(s.emissive.g, s.emissive.b)), 1e-6), s.card);
             normal = s.n;
             anim = s.anim || ((chain_flags & (CHAIN_BENT_GLASS | CHAIN_MOVING_GLASS)) == (CHAIN_BENT_GLASS | CHAIN_MOVING_GLASS));
+            // (What an edit or the clock has changed of what shows here since the frame before: the first sample's to say.)
+            if (LIVE && s.past && P.misc.w < 0.5) { changed = shown_change(s, o, d, hit, width); }
             rough0 = s.roughness;
         }
         if (depth == 1u && spec_lobe) { spec_t = hit.t; }
@@ -1447,10 +1452,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // misc.w = index of this sample within the frame: the first one also writes the g-buffer.
         if (P.misc.w < 0.5) {
             // normal.w: no medium before the hit (`media_composite` writes it where there is one).
-            // albedo.w: 1.0 static, 1.25 stationary bent-glass refraction (clamped only during camera motion), 2.0 animated.
+            // albedo.w: 1.0 static, 1.25 stationary bent-glass refraction (clamped only during camera motion), 2.0 animated;
+            // and with it a sixteenth of the share of what shows here that is other than in the frame before
+            // (`shown_change`; live.wgsl `compose` reads it).
             let jit = 0.5;
             let bent_glass = (chain_flags & CHAIN_BENT_GLASS) != 0u;
-            let anim_tag = select(select(1.0, 1.25, bent_glass), 2.0, anim);
+            let anim_tag = select(select(1.0, 1.25, bent_glass), 2.0, anim) + min(changed, 0.996) * 0.0625;
             accum[pix] = Pixel(vec4<f32>(diff, first_t), vec4<f32>(albedo, anim_tag), vec4<f32>(normal, jit), vec4<f32>(e0, rough0), vec4<f32>(spec, spec_t));
         } else {
             var px = accum[pix];

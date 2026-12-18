@@ -3,7 +3,8 @@
 //!
 //! On macOS 26 and iOS 26 (Apple silicon), MetalFX Frame Interpolation (`MTLFXFrameInterpolator`) generates one
 //! intermediate frame (`2x`) halfway between the previous and current post-processed frames using render-resolution
-//! depth and motion vectors (`sample_vel`). When active, `Latency::Auto` switches `LiveCore` to one frame in flight.
+//! depth and motion vectors (`sample_vel`). How the two frames are shown is the viewer's (view.rs, RUNTIME.md
+//! "Generated frames: how they are shown").
 
 use super::reconstruction::{ReconstructionSize, Skip};
 use super::rendering::FrameGeneration;
@@ -46,6 +47,8 @@ impl FrameGenerationStatus {
 
 pub(super) struct FrameGenerator {
     pub(super) requested: FrameGeneration,
+    /// Why an `auto` request generates nothing for now (`hold`: the frame rate's say, which is the viewer's).
+    held: Option<String>,
     active: bool,
     prepared: bool,
     generated: bool,
@@ -67,6 +70,7 @@ impl Default for FrameGenerator {
     fn default() -> Self {
         Self {
             requested: FrameGeneration::Off,
+            held: None,
             active: false,
             prepared: false,
             generated: false,
@@ -102,6 +106,15 @@ impl FrameGenerator {
             {
                 self.seeded = 0;
             }
+        }
+    }
+
+    /// Holds an `auto` request back (`why`), or lets it run again (None). What is asked for by name (`2x`) runs
+    /// whatever is said here.
+    pub(super) fn hold(&mut self, why: Option<String>) {
+        if self.held != why {
+            self.held = why;
+            self.prepared = false;
         }
     }
 
@@ -177,6 +190,17 @@ impl FrameGenerator {
             }
             return;
         }
+        if let (FrameGeneration::Auto, Some(why)) = (self.requested, &self.held) {
+            self.active = false;
+            self.generated = false;
+            self.fallback = None;
+            self.detail = Some(why.clone());
+            #[cfg(metalfx)]
+            {
+                self.seeded = 0;
+            }
+            return;
+        }
         if diagnostic {
             self.active = false;
             self.generated = false;
@@ -212,7 +236,7 @@ impl FrameGenerator {
         }
         #[cfg(metalfx)]
         {
-            match self.metalfx.prepare(g, size.input, size.output, scaler) {
+            match self.metalfx.prepare(&g.context, size.input, size.output, scaler) {
                 Ok(recreated) => {
                     let pipes = self.pipes.get_or_insert_with(|| FgPipelines::new(g));
                     match &mut self.textures {
@@ -302,7 +326,7 @@ impl FrameGenerator {
         // `colorTexture` and `prevColorTexture` come from `targets.out`, which reconstruction has already resolved to
         // unjittered output-pixel centres.
         let native = match self.metalfx.encode(
-            g,
+            &g.context,
             &textures.color[cur_idx],
             &textures.color[prev_idx],
             &textures.depth,
@@ -377,7 +401,7 @@ struct FgMotionInputs {
     // displacement `-v.xy * F.isz / F.size`. Since `MTLFXFrameInterpolator` has no separate reactive-mask input,
     // attenuate motion by `(1 - reactive)` where animated shading or foreground emission-only volumes override the
     // background surface motion.
-    let motion = -v.xy * vec2<f32>(F.isz) / vec2<f32>(F.size) * (1.0 - clamp(v.w, 0.0, 1.0));
+    let motion = -v.xy * vec2<f32>(F.isz) / vec2<f32>(F.size) * (1.0 - (abs(v.w) - 2.0 * floor(abs(v.w) * 0.5)));
     return FgMotionInputs(depth, motion);
 }
 
@@ -464,6 +488,7 @@ impl FgTextures {
             dimension: wgpu::TextureDimension::D2,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default())
     }

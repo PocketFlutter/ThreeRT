@@ -7,17 +7,20 @@ use web_time::Instant;
 use wgpu::util::DeviceExt;
 
 
+mod checked;
 mod compiler;
 mod effects;
 mod textures_blas;
+use threert_rt_scene::{BuildMode, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
 #[cfg(test)]
 mod tests;
 
+pub use checked::*;
 pub use compiler::*;
 pub use effects::*;
 pub use textures_blas::*;
 use compiler::{guard_room, kernel_checks, KernelMaker, ModuleCache, PipelineMap};
-use effects::{gpu_particle_source, grid_texture, particle_source, GpuParticleSystemGpu, ParticleSystemGpu};
+use effects::{gpu_particle_functions, gpu_particle_source, grid_texture, particle_source, GpuParticleSystemGpu, ParticleSystemGpu};
 use textures_blas::BLAS_BATCH_TRIS;
 
 /// The uploaded texture pages of a texture set (texpack.rs).
@@ -44,9 +47,6 @@ pub struct PagesEdit {
     /// The pages' view, where they are another texture now (they grew): bind groups hold the old one's.
     pub view: Option<wgpu::TextureView>,
 }
-
-#[cfg(dlss)]
-pub(crate) type DlssSdk = std::sync::Arc<std::sync::Mutex<dlss_wgpu::DlssSdk>>;
 
 /// Execution tier selected from the adapter's capabilities (`Gpu::tier`; `GpuOptions::tier` / `THREERT_TIER`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,8 +78,7 @@ impl PipelineTier {
 }
 
 pub struct Gpu {
-    pub instance: wgpu::Instance,
-    pub adapter: wgpu::Adapter,
+    pub context: threert_reconstruction::Context,
     /// GPU timestamp queries are available (used for adaptive samples per frame in the viewer).
     pub timestamps: bool,
     /// Runtime pipeline tier (`Native` vs `WebCompat`).
@@ -88,14 +87,6 @@ pub struct Gpu {
     pub subgroups: bool,
     /// Per-stage storage-buffer limit granted to this device.
     pub max_stage_storage_buffers: u32,
-    #[cfg(dlss)]
-    pub(crate) dlss_sdk: Option<DlssSdk>,
-    /// NGX reported DLSS Ray Reconstruction on this device (with `dlss_sdk`).
-    #[cfg(dlss)]
-    pub(crate) dlss_rr: bool,
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
-    pub adapter_info: wgpu::AdapterInfo,
     /// The kernel reads its seven typed tables from the tables' buffer whole, not from views of their sections
     /// (`GpuOptions::table_views`; merged.rs `TABLE_VIEWS`).
     pub whole_tables: bool,
@@ -105,8 +96,8 @@ pub struct Gpu {
     /// for others (`set_approx`).
     pub approx: u32,
     approx_default: u32,
-    /// Compiled pipelines kept between runs (`GpuOptions::pipeline_cache`), where the backend has such a cache.
-    pipeline_cache: Option<crate::pipeline_cache::PipelineCache>,
+    /// What this device's compiler is asked of a kernel with a scene's functions before the device is.
+    compiler: DeviceCompiler,
     /// Kernel source (hardware or software traversal spliced in); scenes with material functions get their own module.
     source: std::sync::Arc<String>,
     /// The kernel as written: a scene without features that change the source or functions of its own.
@@ -189,7 +180,7 @@ pub struct Params {
     pub time: [f32; 4],      // scene time (s), wetness, rain, -
     pub fog: [f32; 4],       // density at fog height (1/m), height falloff (1/m), fog height (m), start distance (m)
     pub fog_color: [f32; 4], // ambient inscattering radiance rgb, max opacity
-    pub vol: [f32; 4],       // volumetric scattering albedo (0 = off), phase anisotropy, extinction scale in range, -
+    pub vol: [f32; 4],       // volumetric scattering albedo (0 = off), phase anisotropy, extinction scale in range; live: the fog's scattered light is kept in a volume of the view's own (one more than the slot of its cells' records in the direct light's buffer; 0: a camera ray samples it)
     pub vol2: [f32; 4],      // volumetric albedo tint rgb, range (m, 0 = unlimited)
     pub jitter: [f32; 4],    // live: this frame's sub-pixel jitter x, y (every camera ray's); ray tracing off (1); the lights a camera hit resamples in a pass of their own (1: `direct`)
     pub cache: [f32; 4],     // live radiance cache (1 = on), history cap in samples, history cap in frames, -
@@ -202,7 +193,8 @@ pub struct Params {
     /// Live emitter cull's view cone (lib.rs `EmitterCull`): the forward direction it was built for (xyz), the cosine
     /// of its half-angle (w).
     pub lod_view: [f32; 4],
-    /// Light tree (`ltree`): -, its entry count (bits: the first moving emitter's entry), the probability of picking
+    /// Light tree (`ltree`): the live fog's volume's grid (bits: pathtrace.wgsl `fog_grid`; not the tree's, the field
+    /// was free), its entry count (bits: the first moving emitter's entry), the probability of picking
     /// a moving emitter (their share of power), candidates at camera hits (0 = off).
     pub ltree: [f32; 4],
     /// Procedural geometry (F_PROC; scene::proc_data): -, object count, first record in `instances`, -.
@@ -231,6 +223,10 @@ pub struct Params {
     /// the last four's lengths. As written: zeros (the kernel asks the buffers).
     pub live_first: [[u32; 4]; 2],
     pub live_len: [u32; 4],
+    /// The frame drawn before this one (live): the scene time it was drawn at (s; `time`'s then), -, -, -. A camera's
+    /// hit is shaded again as that frame had it, for how much of what it shows is other now (geometry_surface.wgsl
+    /// `shown_change`). Offline: `time`'s.
+    pub before: [f32; 4],
 }
 
 /// A vertex's bytes (`indexed::Vertex`): the stride the acceleration structures read positions by.
@@ -300,47 +296,26 @@ pub struct PendingProc {
 pub struct TopBuild {
     /// Instances (hardware traversal's TLAS instances, software traversal's units) moved, came or went.
     pub instances: bool,
-    /// Instanced meshes' BLASes: new meshes, a skinned model's new pose. (Software traversal: their trees are written
-    /// by then; the top tree is made over their bounds.)
+    /// New or edited meshes take priority over same-commit pose changes.
     pub meshes: Vec<u32>,
+    /// Poses of models whose triangle order is unchanged.
+    pub poses: Vec<u32>,
     /// Procedural BLASes an edit made.
     pub procs: Vec<PendingProc>,
 }
 
 impl TopBuild {
     pub fn any(&self) -> bool {
-        self.instances || !self.meshes.is_empty() || !self.procs.is_empty()
+        self.instances || !self.meshes.is_empty() || !self.poses.is_empty() || !self.procs.is_empty()
     }
 }
 
 /// The build entries of instanced meshes' BLASes over their pool triangles as they are now.
 fn mesh_entries<'a>(accel: &'a Accel, meshes: &[u32]) -> Vec<wgpu::BlasBuildEntry<'a>> {
-    meshes
-        .iter()
-        .map(|&m| {
-            let (parts, sizes) = &accel.mesh_geo[m as usize];
-            debug_assert!(!accel.packed[m as usize], "a compacted BLAS is not built again (mesh {m}): `Gpu::renew_mesh`");
-            wgpu::BlasBuildEntry {
-                blas: &accel.meshes[m as usize],
-                geometry: wgpu::BlasGeometries::TriangleGeometries(
-                    sizes
-                        .iter()
-                        .zip(parts)
-                        .map(|(size, &(first, _))| wgpu::BlasTriangleGeometry {
-                            size,
-                            vertex_buffer: &accel.vertices,
-                            first_vertex: accel.mesh_verts[m as usize].0,
-                            vertex_stride: VERTEX_STRIDE,
-                            index_buffer: Some(&accel.indices),
-                            first_index: Some(accel.index_first + first * 3),
-                            transform_buffer: None,
-                            transform_buffer_offset: None,
-                        })
-                        .collect(),
-                ),
-            }
-        })
-        .collect()
+    meshes.iter().map(|&m| accel.meshes[m as usize].entry(TriangleBuffers {
+        vertices: &accel.vertices, first_vertex: accel.mesh_verts[m as usize].0,
+        vertex_stride: VERTEX_STRIDE, indices: Some(&accel.indices), first_index: accel.index_first,
+    })).collect()
 }
 
 /// The acceleration structure's binding in the scene's group (trace_hw.wgsl `acc`): the last, after every buffer.
@@ -456,22 +431,26 @@ struct SceneBuffers<'a> {
 }
 
 /// The scene's buffers a particle pass writes (particles.wgsl, gpu_particles.wgsl: bindings 2 to 6; the objects'
-/// section of the tables as a buffer of its own). The pass's bind group holds them: one replaced, the group is made
-/// again (`Gpu::rebind_scene`).
+/// section of the tables as a buffer of its own), and the words' heap, a section of which is what the particle nodes
+/// were given for their particles. The pass's bind group holds them: one replaced, the group is made again
+/// (`Gpu::rebind_scene`).
 struct ParticleTargets<'a> {
     vertices: &'a wgpu::Buffer,
     prev_vertices: &'a wgpu::Buffer,
     heap: &'a Heap<Table>,
+    words: &'a Heap<Stream>,
 }
 
 fn buffer_entry(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
 }
 
-/// A particle pass's bind group: its `own` buffers at their bindings, and the scene's it writes.
-fn particle_bind_group(d: &wgpu::Device, pipeline: &wgpu::ComputePipeline, label: &str, own: &[(u32, &wgpu::Buffer)], t: &ParticleTargets) -> wgpu::BindGroup {
+/// A particle pass's bind group: its `own` buffers at their bindings, the scene's it writes and, at `data` if the
+/// pass reads it (particles.wgsl `particle_data`), the particles' data: its section of the words as a buffer of its own.
+fn particle_bind_group(d: &wgpu::Device, pipeline: &wgpu::ComputePipeline, label: &str, own: &[(u32, &wgpu::Buffer)], data: Option<u32>, t: &ParticleTargets) -> wgpu::BindGroup {
     let mut entries: Vec<wgpu::BindGroupEntry> = own.iter().map(|(binding, b)| buffer_entry(*binding, b)).collect();
     entries.extend([buffer_entry(2, t.vertices), buffer_entry(3, t.prev_vertices), wgpu::BindGroupEntry { binding: 5, resource: t.heap.binding(Table::Objects) }]);
+    entries.extend(data.map(|binding| wgpu::BindGroupEntry { binding, resource: t.words.binding(Stream::ParticleData) }));
     d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout: &pipeline.get_bind_group_layout(0), entries: &entries })
 }
 
@@ -562,6 +541,9 @@ pub struct ParticleGpu {
     table: wgpu::Buffer,
     /// The pass's own buffer besides: the last frame's vertices.
     last: wgpu::Buffer,
+    /// Each system's rows of the data the nodes were given for their particles (particles.wgsl `particle_data`: the
+    /// words' `Stream::ParticleData`): (first, count).
+    data_rows: Vec<(u32, u32)>,
     nodes: Vec<u32>,
     systems: u32,
     max_count: u32,
@@ -622,7 +604,7 @@ impl Uploaded {
         let first = self.heap.firsts();
         p.table_first = std::array::from_fn(|k| std::array::from_fn(|j| first.get(k * 4 + j).copied().unwrap_or(0)));
         let first = self.words.firsts();
-        for (k, at) in first.iter().enumerate().take(6) {
+        for (k, at) in first.iter().enumerate().take(8) {
             p.word_first[k / 4][k % 4] = *at;
         }
     }
@@ -674,6 +656,9 @@ pub const F_PROC: u32 = 262144;
 /// Instance colours (`InstancedMesh.setColorAt`): object entries of 4 vec4s, the base colour times the 4th
 /// (`scene::object_stride`).
 pub const F_TINT: u32 = 524288;
+/// A material function reads the object's own space (`Scene::object_space`): the object table holds each object's
+/// world matrix (`scene::object_stride` 7), which the kernel's `object_matrix` reads.
+pub const F_OBJECT: u32 = 1 << 23;
 /// three.js MeshBasicMaterial (`scene::MAT_UNLIT`): seen by camera rays, lit by nothing, lighting nothing.
 pub const F_UNLIT: u32 = 1 << 20;
 /// three.js `scene.background`: camera rays that miss see `Params::background`.
@@ -753,9 +738,9 @@ pub fn environment_features(fog: Option<&crate::desc::Fog>, background: bool, ae
 /// function on an instanced mesh, F_IGLASS for glass on one, F_DEFORM for a mesh that deforms.
 pub fn instance_features(scene: &Scene) -> u32 {
     // (F_GRID also for a volume function that calls `vgrid` on a node without a grid: it reads zeros.)
-    let grid = !scene.grids.is_empty() || (!scene.media.is_empty() && scene.volume_fns.iter().any(|(_, code, helpers)| code.contains("vgrid(") || helpers.contains("vgrid(")));
+    let grid = !scene.grids.is_empty() || (!scene.media.is_empty() && crate::scene::reads_grid(&scene.volume_fns));
     let media = if scene.media.is_empty() { 0 } else { F_MEDIA } | if scene.media.iter().any(|m| m.a[2] != 0) { F_HMEDIA } else { 0 } | if grid { F_GRID } else { 0 };
-    let particles = if scene.particles.iter().any(|p| !p.translucent) || !scene.gpu_particles.is_empty() { F_PEMIT } else { 0 } | if scene.procs.is_empty() { 0 } else { F_PROC } | if scene.tinted { F_TINT } else { 0 } | if scene.gpu_vcolors.is_empty() { 0 } else { F_VCOLOR } | if light_tiles_on() && scene.lights.iter().filter(|l| l.pos[3] != 0.0 && l.ext[3] >= 0.5).count() > RIS_EXACT { F_LISTS } else { 0 };
+    let particles = if scene.particles.iter().any(|p| !p.translucent) || !scene.gpu_particles.is_empty() { F_PEMIT } else { 0 } | if scene.procs.is_empty() { 0 } else { F_PROC } | if scene.tinted { F_TINT } else { 0 } | if scene.object_space { F_OBJECT } else { 0 } | if scene.gpu_vcolors.is_empty() { 0 } else { F_VCOLOR } | if light_tiles_on() && scene.lights.iter().filter(|l| l.pos[3] != 0.0 && l.ext[3] >= 0.5).count() > RIS_EXACT { F_LISTS } else { 0 };
     if scene.gpu_instances.is_empty() {
         return media | particles;
     }
@@ -802,7 +787,7 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
         f |= F_MIRROR;
     }
     if let Some(mask) = std::env::var("THREERT_FEATURES").ok().and_then(|v| v.parse::<u32>().ok()) {
-        f &= mask | F_INST | F_PROC | F_TINT; // not optional: they say what the instances' records / the object table hold
+        f &= mask | F_INST | F_PROC | F_TINT | F_OBJECT; // not optional: they say what the instances' records / the object table hold
     }
     // Features compiled in although the scene does not use them (the perf smoke's cost of a contract compiled in but off).
     if let Some(on) = std::env::var("THREERT_FEATURES_ON").ok().and_then(|v| v.parse::<u32>().ok()) {
@@ -848,24 +833,9 @@ fn stamp() {
 }
 ";
 
-/// Reopen the selected Vulkan adapter with NGX's instance and device extensions. Keep the original adapter
-/// available for fallback, and never replace a non-Vulkan adapter (e.g. when WGPU_BACKEND requests DX12).
-#[cfg(dlss)]
-async fn open_dlss(
-    info: &wgpu::AdapterInfo, desc: &wgpu::DeviceDescriptor<'_>,
-) -> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue, DlssSdk, bool)> {
-    const PROJECT: uuid::Uuid = uuid::uuid!("7e2053f1-3c7a-4d3c-9a60-d28593bcfdb7");
-    let mut support = dlss_wgpu::FeatureSupport::default();
-    let instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    let instance = dlss_wgpu::create_instance(PROJECT, &instance_desc, &mut support)?;
-    anyhow::ensure!(support.super_resolution_supported, "missing NGX Vulkan instance extensions");
-    let adapter = instance.enumerate_adapters(wgpu::Backends::VULKAN).await.into_iter()
-        .find(|adapter| adapter.get_info() == *info)
-        .ok_or_else(|| anyhow!("the selected Vulkan adapter is unavailable in the NGX instance"))?;
-    let (device, queue) = dlss_wgpu::request_device(PROJECT, &adapter, desc, &mut support, Some(desc.required_limits.clone()))?;
-    anyhow::ensure!(support.super_resolution_supported, "missing NGX Vulkan device extensions");
-    let sdk = dlss_wgpu::DlssSdk::new(PROJECT, device.clone())?;
-    Ok((instance, adapter, device, queue, sdk, support.ray_reconstruction_supported))
+impl std::ops::Deref for Gpu {
+    type Target = threert_gpu::GpuContext;
+    fn deref(&self) -> &Self::Target { &self.context }
 }
 
 impl Gpu {
@@ -889,13 +859,11 @@ impl Gpu {
     /// `new_async`, with a host's own options instead of the environment's.
     pub async fn new_async_with(options: GpuOptions) -> Result<Gpu> {
         let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        let mut desc = threert_gpu::instance_descriptor();
         desc.backends = backends;
-        let instance = wgpu::Instance::new(desc);
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None, ..Default::default() })
-            .await
-            .map_err(|e| anyhow!("no GPU adapter: {e}"))?;
+        let merged = cfg!(target_arch = "wasm32") || std::env::var("THREERT_MERGED").is_ok_and(|v| v == "1");
+        let (instance, adapter) = threert_gpu::select_adapter(desc, wgpu::PowerPreference::HighPerformance, !merged)
+            .await.map_err(|e| anyhow!("no GPU adapter: {e}"))?;
         let adapter_info = adapter.get_info();
         let al = adapter.limits();
         // The defaults, lowered where the adapter cannot meet them (the iOS Simulator's GPU allows 15 inter-stage
@@ -909,7 +877,6 @@ impl Gpu {
         // THREERT_MERGED=1, on software traversal (what a browser has) and the device held to the same eight (a
         // layout with more does not validate).
         let force_web = options.tier == Some(PipelineTier::WebCompat);
-        let merged = cfg!(target_arch = "wasm32") || std::env::var("THREERT_MERGED").is_ok_and(|v| v == "1");
         limits.max_storage_buffers_per_shader_stage = if merged { crate::merged::STORAGE_BUFFERS } else { al.max_storage_buffers_per_shader_stage.min(31) };
         let max_stage_storage_buffers = limits.max_storage_buffers_per_shader_stage;
         // Storage + uniform buffers and acceleration structures together (the translucency pass binds 24 storage
@@ -919,7 +886,7 @@ impl Gpu {
         limits.max_blas_geometry_count = al.max_blas_geometry_count;
         limits.max_blas_primitive_count = al.max_blas_primitive_count;
         limits.max_tlas_instance_count = al.max_tlas_instance_count;
-        let hwrt = !merged && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && std::env::var("THREERT_HWRT").map(|v| v != "0").unwrap_or(true);
+        let hwrt = !merged && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && threert_gpu::rays_allowed();
         let tier = if !force_web && hwrt && !merged && max_stage_storage_buffers >= 16 {
             PipelineTier::Native
         } else {
@@ -941,46 +908,13 @@ impl Gpu {
         if !merged && adapter.features().contains(wgpu::Features::FLOAT32_FILTERABLE) {
             features |= wgpu::Features::FLOAT32_FILTERABLE;
         }
-        if !merged && adapter.features().contains(wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING) {
-            features |= wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
-        }
         // Compiled pipelines kept between runs, where a host gave a directory and the backend has a cache.
         let cache_feature = options.pipeline_cache.as_ref().and_then(|_| crate::pipeline_cache::PipelineCache::feature(&adapter, &adapter_info));
         features |= cache_feature.unwrap_or(wgpu::Features::empty());
-        let device_desc = wgpu::DeviceDescriptor {
-            label: Some("threert"),
-            required_features: features,
-            required_limits: limits,
-            // Ray queries are still flagged experimental in wgpu 30.
-            experimental_features: if hwrt { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
-            ..Default::default()
-        };
-        #[cfg(dlss)]
-        let (instance, adapter, device, queue, dlss_sdk, dlss_rr) = {
-            let dlss = if adapter_info.backend == wgpu::Backend::Vulkan && adapter_info.vendor == 0x10de
-                && std::env::var("THREERT_DLSS").is_ok_and(|v| v == "1")
-            {
-                match open_dlss(&adapter_info, &device_desc).await {
-                    Ok(opened) => Some(opened),
-                    Err(err) => {
-                        eprintln!("DLSS unavailable: {err:#}");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            match dlss {
-                Some((instance, adapter, device, queue, sdk, rr)) => (instance, adapter, device, queue, Some(sdk), rr),
-                None => {
-                    let (device, queue) = adapter.request_device(&device_desc).await?;
-                    (instance, adapter, device, queue, None, false)
-                }
-            }
-        };
-        #[cfg(not(dlss))]
-        let (device, queue) = adapter.request_device(&device_desc).await?;
-        let pipeline_cache = cache_feature.and_then(|_| crate::pipeline_cache::PipelineCache::open(&device, options.pipeline_cache.as_ref()?, &adapter_info));
+        let device_desc = threert_gpu::device_descriptor("threert", features, limits, wgpu::MemoryHints::default());
+        let context = threert_reconstruction::Context::request(instance, adapter, device_desc,
+            wgpu::Features::empty(), options.pipeline_cache.as_deref()).await?;
+        let device = &context.device;
         let whole_tables = !merged && !options.table_views_on(merged, cfg!(target_os = "android"));
         let switches = options.kernel;
         let approx = options.approx.unwrap_or(A_LIVE) & A_LIVE;
@@ -1020,13 +954,17 @@ impl Gpu {
         } else {
             (None, None, None, None)
         };
+        let compiler = DeviceCompiler { features: device.features(), downlevel: context.adapter.get_downlevel_capabilities().flags };
         Ok(Gpu {
-            #[cfg(dlss)]
-            dlss_sdk,
-            #[cfg(dlss)]
-            dlss_rr,
-            instance, adapter, timestamps, tier, subgroups, max_stage_storage_buffers, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, source: std::sync::Arc::new(src), module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
+            compiler,
+            context,
+            timestamps, tier, subgroups, max_stage_storage_buffers, whole_tables, switches, approx, approx_default: approx, source: std::sync::Arc::new(src), module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
         })
+    }
+
+    /// What this device's compiler is asked of a module with a scene's functions before the device is.
+    pub fn compiler(&self) -> &DeviceCompiler {
+        &self.compiler
     }
 
     /// Whether this device runs on `PipelineTier::Native` (unconstrained by the browser 8-storage-buffer baseline).
@@ -1035,12 +973,7 @@ impl Gpu {
     }
 
     /// Whether this device successfully initialized NGX with DLSS Super Resolution support.
-    pub fn dlss_supported(&self) -> bool {
-        #[cfg(dlss)]
-        { self.dlss_sdk.is_some() }
-        #[cfg(not(dlss))]
-        { false }
-    }
+    pub fn dlss_supported(&self) -> bool { self.context.dlss_supported() }
 
     /// Whether this device's kernel buffers have the loop guard's count (`guard_room`; always in the merged layout).
     pub fn guard_room(&self) -> bool {
@@ -1049,16 +982,14 @@ impl Gpu {
 
     /// The pipeline cache for the descriptor of a pipeline about to be made (None: nothing is kept between runs).
     pub fn cache(&self) -> Option<&wgpu::PipelineCache> {
-        self.pipeline_cache.as_ref().map(|c| c.for_pipeline())
+        self.context.cache()
     }
 
     /// The pipelines made since the last call, to the cache's file (pipeline_cache.rs: nothing when none was made, or
     /// the cache already had them). The renderer calls it after it compiles a kernel variant, a scene's passes and
     /// the live passes; a host that makes pipelines of its own with `cache` calls it after them.
     pub fn save_pipeline_cache(&self) {
-        if let Some(c) = &self.pipeline_cache {
-            c.save();
-        }
+        self.context.save_pipeline_cache();
     }
 
     /// The approximations of the live views made on this device from now on (`A_*`; None: the options').
@@ -1105,6 +1036,7 @@ impl Gpu {
     fn maker(&self) -> KernelMaker {
         KernelMaker {
             device: self.device.clone(),
+            compiler: self.compiler,
             source: self.source.clone(),
             module: self.module.clone(),
             variant: KernelVariant { native_tier: self.is_native_tier(), subgroups: self.subgroups, merged: self.merged, whole_tables: self.whole_tables, ..KernelVariant::new(self.hwrt, self.switches, 0) },
@@ -1305,7 +1237,7 @@ impl Gpu {
             // (The indices' first word in the words' heap.)
             let index_first = (words.at(Stream::Indices) / 4) as u32;
             // (Room for one at least: a scene of the sky alone.)
-            let t = d.create_tlas(&wgpu::CreateTlasDescriptor { label: None, max_instances: (scene.instances.len() + scene.procs.len() + room.records).max(1) as u32, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
+            let t = RayScene::new(d, (scene.instances.len() + scene.procs.len() + room.records).max(1) as u32, wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE);
             // Per mesh: its geometries, one a section (`InstMesh::parts`): first triangle, count.
             let mesh_parts: Vec<Vec<(u32, u32)>> = scene.meshes.iter().map(|m| m.parts(&scene.sections).into_iter().map(|(at, count)| (m.first + at, count)).collect()).collect();
             // (A translucent particle system's is not flagged opaque: the translucency pass asks for every hit.)
@@ -1337,18 +1269,23 @@ impl Gpu {
                 .collect();
             // A mesh that does not deform is built once, traced fast, and compacted when it is built (below): a build
             // allocates a structure's worst case. Deforming meshes (posed skinned models', particle systems') are
-            // rebuilt every new pose: built fast rather than traced fast, and left as built.
+            // left uncompacted. Only a model's fixed-topology pose can be refitted.
+            let policy = UpdatePolicy::for_device(d);
+            let posed: std::collections::HashSet<u32> = scene.retained.skinned.iter()
+                .filter(|job| job.function.is_none()).map(|job| job.mesh).collect();
             let compacting = std::env::var("THREERT_BLAS_COMPACT").map(|v| v != "0").unwrap_or(true);
             let still = |k: usize| compacting && !scene.meshes[k].deforms && scene.meshes[k].count > 0;
-            let meshes: Vec<wgpu::Blas> = mesh_sizes
-                .iter()
-                .enumerate()
-                .map(|(k, s)| {
-                    let flags = if scene.meshes[k].deforms { wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD } else { wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE };
-                    let flags = if still(k) { flags | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION } else { flags };
-                    d.create_blas(&wgpu::CreateBlasDescriptor { label: None, flags, update_mode: wgpu::AccelerationStructureUpdateMode::Build }, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: s.clone() })
-                })
-                .collect();
+            let meshes: Vec<TriangleMesh> = mesh_sizes.into_iter().zip(&mesh_parts).enumerate().map(|(k, (sizes, parts))| {
+                let usage = if still(k) {
+                    MeshUsage::Compactable
+                } else if scene.meshes[k].deforms {
+                    if posed.contains(&(k as u32)) { policy.deforming() } else { MeshUsage::Dynamic }
+                } else {
+                    MeshUsage::Static
+                };
+                let sections = parts.iter().zip(sizes).map(|(&(first, _), size)| (first * 3, size)).collect();
+                TriangleMesh::new(d, sections, usage)
+            }).collect();
             // What the triangle BLASes' builds allocate (Metal's own sizes; each instanced mesh once): what a deforming
             // mesh's and an edit's hold. A compacted one keeps a part of it, which wgpu does not tell: half in a city
             // and a street, four fifths in one mesh of six million triangles (docs/RUNTIME.md "The scene's triangles").
@@ -1390,15 +1327,14 @@ impl Gpu {
             timings.push(("proc_blas_mb".into(), kept.values().map(|(_, b)| *b).sum::<u64>() as f64 / (1 << 20) as f64));
             *built = kept;
             drop(built);
-            let mesh_geo: Vec<(Vec<(u32, u32)>, Vec<wgpu::BlasTriangleGeometrySizeDescriptor>)> = mesh_parts.into_iter().zip(mesh_sizes).collect();
-            let mut a = Accel { tlas: t, vertices: b_vertices.clone(), indices: words.buffer.clone(), index_first, mesh_verts: ix.meshes.clone(), packed: vec![false; meshes.len()], meshes, mesh_geo, blas_per_tri };
+            let mut a = Accel { tlas: t, policy, vertices: b_vertices.clone(), indices: words.buffer.clone(), index_first, mesh_verts: ix.meshes.clone(), meshes, blas_per_tri };
             // The BLASes' builds (the meshes', then the new procedural ones'), in batches of at most BLAS_BATCH_TRIS
             // triangles (a BLAS larger alone), each submitted and waited for: wgpu-core gives one build a single scratch
             // buffer for all its BLASes, the sum of theirs, and on a GPU of 8 GB a city's (a few thousand meshes) did not
             // fit beside the scene. A batch's still meshes are compacted before the next is built (each a copy into a
             // structure of the size its build reported; the one it was built in is freed), so what is held at once is
             // the compacted ones and one batch as built.
-            let tris: Vec<u64> = a.mesh_geo.iter().map(|(parts, _)| parts.iter().map(|p| p.1 as u64).sum()).chain(proc_new.iter().map(|p| p.2.primitive_count as u64)).collect();
+            let tris: Vec<u64> = a.meshes.iter().map(TriangleMesh::triangles).chain(proc_new.iter().map(|p| p.2.primitive_count as u64)).collect();
             let n = a.meshes.len();
             let mut start = 0;
             while start < tris.len() {
@@ -1420,39 +1356,32 @@ impl Gpu {
                 // (The size a structure compacts to is read back when its build is done: the wait hands it over.)
                 let packed: Vec<usize> = batch.iter().map(|&k| k as usize).filter(|&k| still(k)).collect();
                 for &k in &packed {
-                    a.meshes[k].prepare_compaction_async(|_| {});
+                    a.meshes[k].handle().prepare_compaction_async(|_| {});
                 }
                 self.device.poll(wgpu::PollType::wait_indefinitely())?;
                 for k in packed {
-                    if a.meshes[k].ready_for_compaction() {
-                        a.meshes[k] = self.queue.compact_blas(&a.meshes[k]);
-                        a.packed[k] = true;
-                    }
+                    a.meshes[k].compact_if_ready(&self.queue);
                 }
                 start = end;
             }
             // The last compacted copies are done before the TLAS is built over them: they are the queue's own writes,
             // which go with whatever is submitted next, and on Metal a TLAS built in another submit than a BLAS it
             // references, before that one is done, can see it unbuilt (`build_top`).
-            if a.packed.contains(&true) {
+            if a.meshes.iter().any(TriangleMesh::compacted) {
                 self.queue.submit([]);
                 self.device.poll(wgpu::PollType::wait_indefinitely())?;
             }
             // The instances, of the BLASes as they are now, and the TLAS over them.
             for (k, inst) in scene.instances.iter().enumerate() {
-                let w = inst.world;
-                let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
-                let [r0, r1, r2] = [row(0), row(1), row(2)];
-                let xf = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]];
-                a.tlas[k] = Some(wgpu::TlasInstance::new(&a.meshes[inst.mesh as usize], xf, k as u32, instance_mask(inst.cast_shadow, inst.hidden)));
+                a.tlas.place(k, a.meshes[inst.mesh as usize].handle(), tlas_rows(inst.world), k as u32, instance_mask(inst.cast_shadow, inst.hidden));
             }
             for (j, p) in scene.procs.iter().enumerate() {
                 let record = (scene.gpu_instances.len() + j) as u32;
                 let k = scene.proc_layout.as_ref().map_or(j, |l| l.blob_of[j]);
-                a.tlas[proc_base + j] = Some(wgpu::TlasInstance::new(&geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden)));
+                a.tlas.place(proc_base + j, &geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden));
             }
             let mut enc = d.create_command_encoder(&Default::default());
-            enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), [&a.tlas]);
+            a.tlas.encode(&mut enc, &[]);
             self.queue.submit([enc.finish()]);
             self.device.poll(wgpu::PollType::wait_indefinitely())?;
             accel = Some(a);
@@ -1471,7 +1400,7 @@ impl Gpu {
             Some(a) if !layered.is_empty() => {
                 let mut tlas = d.create_tlas(&wgpu::CreateTlasDescriptor { label: Some("translucent"), max_instances: layered.len() as u32, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
                 for (k, &(mesh, record)) in layered.iter().enumerate() {
-                    tlas[k] = Some(wgpu::TlasInstance::new(&a.meshes[mesh as usize], [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], record, 0xff));
+                    tlas[k] = Some(wgpu::TlasInstance::new(a.meshes[mesh as usize].handle(), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], record, 0xff, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
                 }
                 let params = d.create_buffer(&wgpu::BufferDescriptor { label: Some("translucent params"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
                 let points = d.create_buffer(&wgpu::BufferDescriptor { label: Some("volume points"), size: VOLUME_TRAIN_CAP as u64 * 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
@@ -1491,32 +1420,35 @@ impl Gpu {
         // Particle systems (hardware RT: the pass writes their BLASes' input).
         let particles = match &accel {
             Some(a) if !scene.particles.is_empty() => {
-                let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles"), source: wgpu::ShaderSource::Wgsl(particle_source(scene).into()) });
-                let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("particles"), layout: None, module: &module, entry_point: Some("particles"), compilation_options: wgpu::PipelineCompilationOptions { constants: &object_stride, ..Default::default() }, cache: self.cache() });
+                let fns = Functions::of("particle function", "its particles are not drawn", "pf_", &scene.particle_fns);
+                let pipeline = made_of(d, &fns, &|kept| particle_source(&scene.particle_fns, kept), &|wgsl| self.compiler.takes(wgsl, &object_stride), &|wgsl| {
+                    let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+                    d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("particles"), layout: None, module: &module, entry_point: Some("particles"), compilation_options: wgpu::PipelineCompilationOptions { constants: &object_stride, ..Default::default() }, cache: self.cache() })
+                });
                 let sm = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("stamp"), source: wgpu::ShaderSource::Wgsl(STAMP_WGSL.into()) });
                 let sp = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("stamp"), layout: None, module: &sm, entry_point: Some("stamp"), compilation_options: Default::default(), cache: self.cache() });
                 // The stamps depend on what is rebuilt last: the translucent TLAS when there is one.
-                let stl = translucent.as_ref().map_or(&a.tlas, |t| &t.tlas);
+                let stl = translucent.as_ref().map_or(a.tlas.handle(), |t| &t.tlas);
                 let sbg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("stamp"), layout: &sp.get_bind_group_layout(0), entries: &[e(0, &b_vertices), wgpu::BindGroupEntry { binding: 1, resource: stl.as_binding() }] });
                 let stamp = (sp, sbg);
                 let systems: Vec<ParticleSystemGpu> = scene
                     .particles
                     .iter()
                     .map(|ps| {
-                        let o = &scene.objects[ps.object as usize * scene.object_stride()];
                         let mut p = [0.0f32; 32];
                         p.copy_from_slice(&ps.params);
                         // (A system hidden at build runs nothing: its quads stay collapsed at the node.)
                         // (Its mesh's first vertex: four a particle.)
-                        ParticleSystemGpu { a: [ix.meshes[ps.mesh as usize].0, if ps.hidden { 0 } else { ps.count }, ps.object, ps.func], b: [ps.seed, ix.meshes[ps.mesh as usize].0 - ix.dynamic.0, 0, 0], c: [o[0], o[1], o[2], 0.0], p, d: ps.custom }
+                        ParticleSystemGpu { a: [ix.meshes[ps.mesh as usize].0, if ps.hidden { 0 } else { ps.count }, ps.object, ps.func], b: [ps.seed, ix.meshes[ps.mesh as usize].0 - ix.dynamic.0, ps.data, ps.rows], c: [if ps.translucent { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], p, d: ps.custom, m: ps.matrix }
                     })
                     .collect();
-                // COPY_DST: pivot updates (`set_particle_pivot`).
+                // COPY_DST: the nodes' matrices as they move (`set_particle_matrix`).
                 let b_sys = buf("particle systems", bytemuck::cast_slice(&systems), edit);
-                let params = d.create_buffer(&wgpu::BufferDescriptor { label: Some("particle params"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                let data_rows = scene.particles.iter().map(|p| (p.data, p.count * p.rows)).collect();
+                let params = d.create_buffer(&wgpu::BufferDescriptor { label: Some("particle params"), size: 64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
                 let last = d.create_buffer(&wgpu::BufferDescriptor { label: Some("particles last"), size: last_bytes, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
-                let written = ParticleTargets { vertices: &b_vertices, prev_vertices: &b_prev, heap: &heap };
-                let pbg = particle_bind_group(d, &pipeline, "particles", &[(0, &params), (1, &b_sys), (7, &last)], &written);
+                let written = ParticleTargets { vertices: &b_vertices, prev_vertices: &b_prev, heap: &heap, words: &words };
+                let pbg = particle_bind_group(d, &pipeline, "particles", &[(0, &params), (1, &b_sys), (7, &last)], Some(8), &written);
                 let nodes = scene.particles.iter().map(|p| p.seed).collect();
                 let meshes = scene.particles.iter().map(|p| p.mesh).collect();
                 let counts = scene.particles.iter().map(|p| p.count).collect();
@@ -1533,7 +1465,7 @@ impl Gpu {
                     })
                     .collect();
                 let customs = std::cell::RefCell::new(scene.particles.iter().map(|p| p.custom).collect());
-                Some(ParticleGpu { pipeline, stamp, bg: pbg, params, table: b_sys, last, nodes, systems: systems.len() as u32, max_count: scene.particles.iter().map(|p| p.count).max().unwrap_or(0), fresh: std::cell::Cell::new(true), meshes, counts, translucent: translucent_sys, hidden, spark_window, customs })
+                Some(ParticleGpu { pipeline, stamp, bg: pbg, params, table: b_sys, last, data_rows, nodes, systems: systems.len() as u32, max_count: scene.particles.iter().map(|p| p.count).max().unwrap_or(0), fresh: std::cell::Cell::new(true), meshes, counts, translucent: translucent_sys, hidden, spark_window, customs })
             }
             _ => None,
         };
@@ -1541,8 +1473,10 @@ impl Gpu {
         // voxel occupancy grid they collide with (a word without one).
         let gpu_particles = match &accel {
             Some(a) if !scene.gpu_particles.is_empty() => {
-                let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu particles"), source: wgpu::ShaderSource::Wgsl(gpu_particle_source(scene).into()) });
-                let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("gpu particles"), layout: None, module: &module, entry_point: Some("gpu_particles"), compilation_options: wgpu::PipelineCompilationOptions { constants: &object_stride, ..Default::default() }, cache: self.cache() });
+                let pipeline = made_of(d, &gpu_particle_functions(&scene.particle_programs), &|kept| gpu_particle_source(&scene.particle_programs, kept), &|wgsl| self.compiler.takes(wgsl, &object_stride), &|wgsl| {
+                    let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu particles"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+                    d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("gpu particles"), layout: None, module: &module, entry_point: Some("gpu_particles"), compilation_options: wgpu::PipelineCompilationOptions { constants: &object_stride, ..Default::default() }, cache: self.cache() })
+                });
                 let systems: Vec<GpuParticleSystemGpu> = scene
                     .gpu_particles
                     .iter()
@@ -1566,8 +1500,8 @@ impl Gpu {
                 if let Some(o) = &scene.voxel_occupancy {
                     o.write().unwrap().dirty.clear();
                 }
-                let written = ParticleTargets { vertices: &b_vertices, prev_vertices: &b_prev, heap: &heap };
-                let bg = particle_bind_group(d, &pipeline, "gpu particles", &[(0, &params), (1, &table), (7, &last), (8, &state), (9, &spawns), (10, &grid)], &written);
+                let written = ParticleTargets { vertices: &b_vertices, prev_vertices: &b_prev, heap: &heap, words: &words };
+                let bg = particle_bind_group(d, &pipeline, "gpu particles", &[(0, &params), (1, &table), (7, &last), (8, &state), (9, &spawns), (10, &grid)], None, &written);
                 let host = scene.gpu_particles.iter().map(|ps| (0u32, 0.0f32, ps.rate)).collect();
                 let sm = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("stamp"), source: wgpu::ShaderSource::Wgsl(STAMP_WGSL.into()) });
                 let sp = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("stamp"), layout: None, module: &sm, entry_point: Some("stamp"), compilation_options: Default::default(), cache: self.cache() });
@@ -1609,7 +1543,9 @@ impl Gpu {
         let index_bytes = (ix.indices.len() + room_tris) * 12;
         // The cutouts' maps: as they are (an edit's cutout has none: cutout.rs).
         let maps: &[u8] = bytemuck::cast_slice(&scene.cutout_maps);
-        let sizes = |room: usize| [(env_cdf.len() * 4) as u64, ((head + blob_words + room) * 4) as u64, color_bytes as u64, row_bytes as u64, index_bytes as u64, maps.len() as u64];
+        // What the particle nodes were given for their particles: as it is (rows are added by a rebuild).
+        let pdata: &[u8] = bytemuck::cast_slice(&scene.particle_data);
+        let sizes = |room: usize| [(env_cdf.len() * 4) as u64, ((head + blob_words + room) * 4) as u64, color_bytes as u64, row_bytes as u64, index_bytes as u64, maps.len() as u64, pdata.len() as u64];
         let (used, limit) = (Heap::<Stream>::size_for(&sizes(0)), self.device.limits().max_storage_buffer_binding_size as u64);
         if used > limit {
             return Err(anyhow!("procedural geometry: {} MB of data, more than this device binds in one buffer ({} MB)", used >> 20, limit >> 20));
@@ -1635,6 +1571,7 @@ impl Gpu {
                 heap.write(&self.queue, Stream::Rows, 0, rows);
                 heap.write(&self.queue, Stream::Indices, 0, bytemuck::cast_slice(&ix.indices));
                 heap.write(&self.queue, Stream::Cutouts, 0, maps);
+                heap.write(&self.queue, Stream::ParticleData, 0, pdata);
                 let mut e = self.device.create_command_encoder(&Default::default());
                 e.copy_buffer_to_buffer(&c.buf, c.offset, &heap.buffer, heap.at(Stream::Procs) + blob_at, c.bytes);
                 self.queue.submit([e.finish()]);
@@ -1646,6 +1583,7 @@ impl Gpu {
                 put(Stream::Rows, 0, rows);
                 put(Stream::Indices, 0, bytemuck::cast_slice(&ix.indices));
                 put(Stream::Cutouts, 0, maps);
+                put(Stream::ParticleData, 0, pdata);
                 let Some(l) = l else { return };
                 put(Stream::Procs, 0, bytemuck::cast_slice(&l.head));
                 for (blob, off) in &l.blobs {
@@ -1709,7 +1647,7 @@ impl Gpu {
             f.bg = self.emitter_fill_bind_group(&f.runs, &up.vertices, &up.heap, &up.words);
         }
         if let Some(k) = &mut up.skin {
-            k.bg = skin_bind_group(&self.device, &k.pipeline, [&k.params, &k.blocks, &k.table, &k.corners, &k.palette], &up.vertices);
+            k.bg = skin_bind_group(&self.device, &k.pipeline, [&k.params, &k.blocks, &k.table, &k.corners, &k.palette], &up.vertices, &k.morphs);
             if let Some(l) = &mut k.leaves {
                 l.bg = Some(leaf_gather_bind_group(&self.device, l, &up.vertices, &up.words.buffer, &up.bg_parts.leaves));
             }
@@ -1721,12 +1659,12 @@ impl Gpu {
         if up.accel.is_none() {
             return;
         }
-        let written = ParticleTargets { vertices: &up.vertices, prev_vertices: &up.prev_vertices, heap: &up.heap };
+        let written = ParticleTargets { vertices: &up.vertices, prev_vertices: &up.prev_vertices, heap: &up.heap, words: &up.words };
         if let Some(p) = &mut up.particles {
-            p.bg = particle_bind_group(&self.device, &p.pipeline, "particles", &[(0, &p.params), (1, &p.table), (7, &p.last)], &written);
+            p.bg = particle_bind_group(&self.device, &p.pipeline, "particles", &[(0, &p.params), (1, &p.table), (7, &p.last)], Some(8), &written);
         }
         if let Some(p) = &mut up.gpu_particles {
-            p.bg = particle_bind_group(&self.device, &p.pipeline, "gpu particles", &[(0, &p.params), (1, &p.table), (7, &p.last), (8, &p.state), (9, &p.spawns), (10, &p.grid)], &written);
+            p.bg = particle_bind_group(&self.device, &p.pipeline, "gpu particles", &[(0, &p.params), (1, &p.table), (7, &p.last), (8, &p.state), (9, &p.spawns), (10, &p.grid)], None, &written);
         }
     }
 
@@ -1787,11 +1725,14 @@ impl Gpu {
         let (w, h) = (scene.width, scene.height);
         let up = self.upload(scene, &self.accum_buffer(w, h), nodes, emitters, emitter_tris, emitter_runs, light_tree, env, env_cdf, energy, timings)?;
         let pipeline = self.pipeline(&up.kernel, false);
-        // Particles: placed once, at the scene time and camera.
+        // Particles: placed once, at the scene time and camera. (As they are, however thin: many rays a pixel find
+        // what one of them covers of it.)
         if up.particles.is_some() {
             let mut e = d.create_command_encoder(&Default::default());
-            let (c, f) = (base.cam_pos, base.cam_fwd);
-            self.run_particles(&up, [c[0], c[1], c[2]], [f[0], f[1], f[2]], base.time[0], 1.0 / 60.0, base.time[2], base.time[1], &mut e, None, None);
+            let (c, f, u) = (base.cam_pos, base.cam_fwd, base.cam_up);
+            // (`cam_pos.w`: tan(fov / 2).)
+            let view = ParticleView::new([c[0], c[1], c[2]], [f[0], f[1], f[2]], [u[0], u[1], u[2]], c[3], h, None);
+            self.run_particles(&up, &view, base.time[0], 1.0 / 60.0, base.time[2], base.time[1], &mut e, None, None);
             self.queue.submit([e.finish()]);
         }
         // Stateful particles: simulated from the scene's start to its time at 60 steps a second (the spawns of the game's
